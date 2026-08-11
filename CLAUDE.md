@@ -22,6 +22,20 @@ remember(content="...", owner_scope="project",
          active_project_id="project:7fc13180d0272691")
 ```
 
+**Hand off and share to the developer as `user_003`** (Igor). A `user_id` resolves directly; an
+email would resolve through a directory lookup that 404s on an exact-match miss, and does not
+belong in a tracked repository. Note `user_003` is **DEV-specific** — do not carry it to a
+PROD-facing setup.
+
+```python
+commit_task_memories(..., hand_off_to="user_003")          # milestone recap, for review
+share_memory(selector_kind="memory", selector_id="<id>",
+             grantee="user_003", bound_scope="project")     # a single finding
+```
+
+Writing a memory does not publish it. Another identity — the developer, or the other agent —
+sees nothing until an explicit share exists. Find the other agent with `list_grantees(role="coder")`.
+
 The project is declared **`restrict`**, so the article arm answers from the brief and nothing
 else. Documents, your own memories, and code sessions are not restricted.
 
