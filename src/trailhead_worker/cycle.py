@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from trailhead_worker.api_client import PostOutcome, TrailheadClient
 from trailhead_worker.models import MissingCoordinates, Observation, Trail
@@ -35,6 +36,7 @@ class CycleReport:
     provider_failures: int = 0
     missing_coordinates: int = 0
     buffered: int = 0
+    superseded: int = 0
     trails_seen: int = 0
     endpoint_missing: bool = False
     failures: list[str] = field(default_factory=list)
@@ -74,12 +76,20 @@ class PollingCycle:
         self._client = client
         self._provider = provider
         self._buffer = buffer if buffer is not None else ObservationBuffer()
+        # The newest observed_at this worker has successfully landed per trail.
+        # Guards the replay hazard documented on `_deliver`.
+        self._latest_landed: dict[str, datetime] = {}
 
     async def run_once(self) -> CycleReport:
         report = CycleReport()
 
         # Retry anything the API refused last time, before adding to the pile.
+        # Draining first is what keeps a cycle's own posts in ascending time
+        # order: buffered readings are older than the poll about to happen.
         for trail_id, observation in self._buffer.drain():
+            if self._is_superseded(trail_id, observation):
+                report.superseded += 1
+                continue
             await self._deliver(trail_id, observation, report)
 
         try:
@@ -116,10 +126,41 @@ class PollingCycle:
 
         await self._deliver(trail.id, Observation.from_reading(reading), report)
 
+    def _is_superseded(self, trail_id: str, observation: Observation) -> bool:
+        """True if a newer reading for this trail has already landed.
+
+        The API derives a trail's condition from the observation it was just
+        sent, not from the newest one it holds. So re-posting a buffered
+        reading after a newer one has landed does not merely waste a call --
+        it moves the trail's condition backwards onto older weather, stamps it
+        with a current `derived_at`, and the read surface then reports it with
+        `stale: false`. Verified against a running API: a trail reading `good`
+        went to `impassable` on a six-hour-old reading, and stayed there,
+        because the corrective re-post is idempotent and derives nothing.
+
+        Dropping the reading loses nothing: a newer observation for the same
+        trail has already superseded it.
+        """
+        landed = self._latest_landed.get(trail_id)
+        if landed is None or observation.observed_at > landed:
+            return False
+        logger.info(
+            "dropping buffered observation for %s at %s; %s has already landed",
+            trail_id,
+            observation.observed_at.isoformat(),
+            landed.isoformat(),
+        )
+        return True
+
     async def _deliver(
         self, trail_id: str, observation: Observation, report: CycleReport
     ) -> None:
         outcome = await self._client.post_observation(trail_id, observation)
+
+        if outcome in (PostOutcome.CREATED, PostOutcome.ALREADY_RECORDED):
+            landed = self._latest_landed.get(trail_id)
+            if landed is None or observation.observed_at > landed:
+                self._latest_landed[trail_id] = observation.observed_at
 
         if outcome is PostOutcome.CREATED:
             report.posted += 1

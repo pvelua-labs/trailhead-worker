@@ -122,6 +122,62 @@ async def test_failed_posts_are_buffered_and_retried_next_cycle():
     assert len(buffer) == 0
 
 
+async def test_a_buffered_reading_is_dropped_once_a_newer_one_has_landed():
+    """The API derives from the observation just posted, not the newest it holds.
+
+    Replaying an older buffered reading after a newer one landed would move the
+    trail's condition backwards onto stale weather and stamp it `stale: false`.
+    Reproduced against a live API before this guard existed.
+    """
+    older = Observation.from_reading(
+        WeatherReading(
+            observed_at=datetime(2026, 8, 10, 20, 0, tzinfo=timezone.utc),
+            precipitation_mm_24h=12.0,
+            precipitation_mm_72h=40.0,
+            temperature_c=9.0,
+            snow_depth_cm=0.0,
+        )
+    )
+    buffer = ObservationBuffer()
+    buffer.add("t_a", older)
+
+    client = FakeClient([trail("t_a")])
+    cycle = PollingCycle(client, FakeProvider(), buffer)
+
+    # READING is 06:00 on 2026-08-10; the buffered one is 20:00, so on the
+    # first cycle the buffered reading is genuinely newer and must be posted.
+    first = await cycle.run_once()
+    assert first.superseded == 0
+    assert [o.observed_at.hour for _, o in client.posts] == [20, 6]
+
+    # Now 20:00 has landed. Re-buffer it and confirm the replay is dropped.
+    buffer.add("t_a", older)
+    client.posts.clear()
+    second = await cycle.run_once()
+
+    assert second.superseded == 1
+    assert all(o.observed_at.hour != 20 for _, o in client.posts), (
+        "the superseded reading must not be replayed"
+    )
+
+
+async def test_a_buffered_reading_newer_than_anything_landed_is_still_sent():
+    client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.FAILED})
+    buffer = ObservationBuffer()
+    cycle = PollingCycle(client, FakeProvider(), buffer)
+
+    await cycle.run_once()
+    assert len(buffer) == 1, "a failed post is buffered"
+
+    # Nothing has landed for this trail, so the retry must go out.
+    client._outcomes = {}
+    client.posts.clear()
+    report = await cycle.run_once()
+
+    assert report.superseded == 0
+    assert report.posted == 2
+
+
 async def test_the_buffer_is_bounded_so_an_outage_cannot_leak_memory():
     buffer = ObservationBuffer(limit=2)
     observation = Observation.from_reading(READING)
