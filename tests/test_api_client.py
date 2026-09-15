@@ -151,21 +151,81 @@ async def test_the_post_url_matches_the_contract():
     assert seen["url"] == "http://api.test/api/v1/trails/t_ridgeway/observations"
 
 
-async def test_list_trails_unwraps_the_trails_key():
-    payload = {
-        "trails": [
-            {
-                "id": "t_a",
-                "name": "A",
-                "surface": "dirt",
-                "elevation_m": 10,
-                "latitude": 1.0,
-                "longitude": 2.0,
-            }
-        ]
+def trail_item(trail_id="t_a", **overrides) -> dict:
+    """One element of `GET /api/v1/trails`, never derived yet (contract section 1)."""
+    item = {
+        "id": trail_id,
+        "name": "A",
+        "surface": "dirt",
+        "elevation_m": 10,
+        "latitude": 1.0,
+        "longitude": 2.0,
+        "condition": {
+            "status": "unknown",
+            "reason": "no observations yet",
+            "derived_at": None,
+            "stale": True,
+        },
     }
-    client = client_for(lambda r: httpx.Response(200, json=payload))
-    trails = await client.list_trails()
+    item.update(overrides)
+    return item
 
-    assert [t.id for t in trails] == ["t_a"]
-    assert trails[0].coordinates() == (1.0, 2.0)
+
+def catalogue_client(*items) -> TrailheadClient:
+    payload = {"trails": list(items)}
+    return client_for(lambda r: httpx.Response(200, json=payload))
+
+
+async def test_list_trails_unwraps_the_trails_key():
+    catalogue = await catalogue_client(trail_item("t_a")).list_trails()
+
+    assert [t.id for t in catalogue.trails] == ["t_a"]
+    assert catalogue.trails[0].coordinates() == (1.0, 2.0)
+    assert catalogue.malformed == []
+
+
+async def test_one_malformed_element_is_skipped_and_the_rest_are_listed():
+    """Contract section 10 (2026-09-15), guarantee (w1).
+
+    Discovery rides on this listing. If one bad element failed the whole read,
+    every trail -- including any just created -- would go unobserved.
+    """
+    catalogue = await catalogue_client(
+        trail_item("t_a"),
+        {"name": "has no id"},
+        {"id": "t_b", "name": "B"},
+        "not an object",
+        trail_item("t_c"),
+    ).list_trails()
+
+    assert [t.id for t in catalogue.trails] == ["t_a", "t_c"]
+    assert len(catalogue.malformed) == 3
+    assert "catalogue element 1" in catalogue.malformed[0]
+    assert "'t_b'" in catalogue.malformed[1]
+    assert "catalogue element 3" in catalogue.malformed[2]
+
+
+async def test_list_trails_reads_derived_at_from_the_read_surface_condition():
+    derived = trail_item(
+        "t_b",
+        condition={
+            "status": "muddy",
+            "reason": "22 mm of rain in the last 72 h on a dirt surface",
+            "derived_at": "2026-08-10T06:00:05Z",
+            "stale": False,
+        },
+    )
+    catalogue = await catalogue_client(trail_item("t_a"), derived).list_trails()
+
+    assert catalogue.trails[0].condition.derived_at is None
+    assert catalogue.trails[1].condition.derived_at == datetime(
+        2026, 8, 10, 6, 0, 5, tzinfo=timezone.utc
+    )
+
+
+async def test_an_unparseable_derived_at_makes_the_element_malformed():
+    bad = trail_item("t_a", condition={"status": "good", "derived_at": "yesterday"})
+    catalogue = await catalogue_client(bad, trail_item("t_b")).list_trails()
+
+    assert [t.id for t in catalogue.trails] == ["t_b"]
+    assert "'t_a'" in catalogue.malformed[0]

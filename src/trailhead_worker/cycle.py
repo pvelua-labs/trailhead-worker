@@ -24,6 +24,17 @@ logger = logging.getLogger(__name__)
 # the next poll supersedes them anyway.
 DEFAULT_BUFFER_LIMIT = 500
 
+# How the underived-trail alarm names a trail's last outcome. Worded for someone
+# reading the log with neither service's code open.
+_OUTCOME_DESCRIPTIONS = {
+    PostOutcome.CREATED: "observation accepted (201)",
+    PostOutcome.ALREADY_RECORDED: "observation already recorded (200)",
+    PostOutcome.UNKNOWN_TRAIL: "the API answered unknown trail (404)",
+    PostOutcome.REJECTED: "observation rejected as malformed (422)",
+    PostOutcome.NO_SUCH_ENDPOINT: "ingest endpoint missing; observation buffered",
+    PostOutcome.FAILED: "the API refused the write; observation buffered",
+}
+
 
 @dataclass
 class CycleReport:
@@ -35,10 +46,12 @@ class CycleReport:
     rejected: int = 0
     provider_failures: int = 0
     missing_coordinates: int = 0
+    malformed_trails: int = 0
     buffered: int = 0
     superseded: int = 0
     trails_seen: int = 0
     endpoint_missing: bool = False
+    unobserved: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -79,6 +92,12 @@ class PollingCycle:
         # The newest observed_at this worker has successfully landed per trail.
         # Guards the replay hazard documented on `_deliver`.
         self._latest_landed: dict[str, datetime] = {}
+        # Successful catalogue reads so far, the listing in which each trail was
+        # first seen, and what last happened when the worker tried to observe it.
+        # All in memory: see `_check_observed` for why that is enough.
+        self._listings = 0
+        self._first_seen: dict[str, int] = {}
+        self._last_outcome: dict[str, str] = {}
 
     async def run_once(self) -> CycleReport:
         report = CycleReport()
@@ -93,24 +112,55 @@ class PollingCycle:
             await self._deliver(trail_id, observation, report)
 
         try:
-            trails = await self._client.list_trails()
+            catalogue = await self._client.list_trails()
         except Exception as exc:  # noqa: BLE001 - the API being unreachable is expected
             logger.warning("could not fetch the trail catalogue: %s", exc)
             report.failures.append(f"list_trails: {exc}")
             return report
 
-        report.trails_seen = len(trails)
-        for trail in trails:
+        self._listings += 1
+        for problem in catalogue.malformed:
+            logger.error("%s", problem)
+            report.failures.append(problem)
+        report.malformed_trails = len(catalogue.malformed)
+
+        report.trails_seen = len(catalogue.trails)
+        for trail in catalogue.trails:
+            self._check_observed(trail, report)
             await self._poll_trail(trail, report)
 
         report.buffered = len(self._buffer)
         self._warn_if_silently_idle(report)
         return report
 
+    def _check_observed(self, trail: Trail, report: CycleReport) -> None:
+        """Say so loudly when a listed trail has still never been derived.
+
+        Contract section 10 (2026-09-15), guarantee (w2): a trail still listed
+        with `derived_at` null one full poll cycle after the worker first saw it
+        is a bug, logged at ERROR every cycle until it clears. Without this, a
+        trail created through the API that never gets observed reads `unknown`
+        forever while both services look healthy.
+
+        First sight is held in memory only. A restart treats every trail as new,
+        which delays the alarm by one cycle and can never raise a false one.
+        """
+        first_seen = self._first_seen.setdefault(trail.id, self._listings)
+        if trail.condition.derived_at is not None or first_seen == self._listings:
+            return
+        logger.error(
+            "trail %s has no derived condition a full poll cycle after the worker "
+            "first listed it; last outcome: %s",
+            trail.id,
+            self._last_outcome.get(trail.id, "no attempt recorded"),
+        )
+        report.unobserved.append(trail.id)
+
     async def _poll_trail(self, trail: Trail, report: CycleReport) -> None:
         try:
             latitude, longitude = trail.coordinates()
         except MissingCoordinates as exc:
+            self._last_outcome[trail.id] = "listed without coordinates"
             report.missing_coordinates += 1
             report.failures.append(str(exc))
             return
@@ -120,6 +170,7 @@ class PollingCycle:
         except ProviderError as exc:
             # Log, retry next cycle, derive nothing. Never write a guess.
             logger.warning("weather lookup failed for %s: %s", trail.id, exc)
+            self._last_outcome[trail.id] = f"weather lookup failed: {exc}"
             report.provider_failures += 1
             report.failures.append(f"{trail.id}: {exc}")
             return
@@ -156,6 +207,7 @@ class PollingCycle:
         self, trail_id: str, observation: Observation, report: CycleReport
     ) -> None:
         outcome = await self._client.post_observation(trail_id, observation)
+        self._last_outcome[trail_id] = _OUTCOME_DESCRIPTIONS[outcome]
 
         if outcome in (PostOutcome.CREATED, PostOutcome.ALREADY_RECORDED):
             landed = self._latest_landed.get(trail_id)

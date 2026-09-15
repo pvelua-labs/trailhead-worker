@@ -8,7 +8,7 @@ worker reports facts about weather (contract section 3).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 
@@ -27,12 +27,36 @@ def to_iso_z(moment: datetime) -> str:
 
 
 @dataclass(frozen=True)
+class TrailCondition:
+    """A trail's condition as the read surface serves it (contract section 1).
+
+    Deliberately not shared with the ingest response's condition, which has a
+    different shape. The worker reads only what it acts on: whether any
+    derivation exists yet (`derived_at` is null until one does).
+    """
+
+    status: str | None = None
+    derived_at: datetime | None = None
+
+    @classmethod
+    def from_api(cls, payload: object) -> TrailCondition:
+        if payload is None:
+            return cls()
+        if not isinstance(payload, dict):
+            raise ValueError(f"condition is not an object: {payload!r}")
+        stamp = payload.get("derived_at")
+        return cls(
+            status=payload.get("status"),
+            derived_at=None if stamp is None else datetime.fromisoformat(stamp),
+        )
+
+
+@dataclass(frozen=True)
 class Trail:
     """A trail as the API serves it.
 
-    `latitude` and `longitude` are Optional only because the API does not
-    currently serialise them -- see `coordinates()`. Once the contract change
-    lands they are always present in practice.
+    `latitude` and `longitude` are Optional so that a trail listed without them
+    can be reported rather than polled at a default -- see `coordinates()`.
     """
 
     id: str
@@ -41,29 +65,51 @@ class Trail:
     elevation_m: int | None = None
     latitude: float | None = None
     longitude: float | None = None
+    condition: TrailCondition = field(default_factory=TrailCondition)
 
     @classmethod
-    def from_api(cls, payload: dict) -> Trail:
-        return cls(
-            id=payload["id"],
-            name=payload["name"],
-            surface=payload["surface"],
-            elevation_m=payload.get("elevation_m"),
-            latitude=payload.get("latitude"),
-            longitude=payload.get("longitude"),
-        )
+    def from_api(cls, payload: object) -> Trail:
+        """Parse one catalogue element. Raises `MalformedTrail` if it is unusable."""
+        if not isinstance(payload, dict):
+            raise MalformedTrail(None, f"not an object: {payload!r}")
+        trail_id = payload.get("id")
+        if not isinstance(trail_id, str) or not trail_id:
+            raise MalformedTrail(None, "it has no id")
+        try:
+            return cls(
+                id=trail_id,
+                name=payload["name"],
+                surface=payload["surface"],
+                elevation_m=payload.get("elevation_m"),
+                latitude=payload.get("latitude"),
+                longitude=payload.get("longitude"),
+                condition=TrailCondition.from_api(payload.get("condition")),
+            )
+        except KeyError as exc:
+            raise MalformedTrail(trail_id, f"missing {exc}") from exc
+        except (TypeError, ValueError) as exc:
+            raise MalformedTrail(trail_id, str(exc)) from exc
 
     def coordinates(self) -> tuple[float, float]:
         """The weather call's input. Raises if the API withheld them.
 
-        This is deliberately loud. `trailhead-api` stores latitude and
-        longitude but does not yet serialise them, which leaves the worker with
-        nothing to poll. Defaulting to (0, 0) or skipping quietly would turn a
-        contract gap into a worker that runs forever and reports nothing.
+        This is deliberately loud. Contract section 1 makes coordinates part of
+        the read surface; defaulting to (0, 0) or skipping quietly would turn a
+        contract violation into a worker that polls the Gulf of Guinea, or
+        runs forever and reports nothing.
         """
         if self.latitude is None or self.longitude is None:
             raise MissingCoordinates(self.id)
         return self.latitude, self.longitude
+
+
+class MalformedTrail(Exception):
+    """A catalogue element the worker cannot use. Skipped, never fatal to a cycle."""
+
+    def __init__(self, trail_id: str | None, reason: str) -> None:
+        super().__init__(reason)
+        self.trail_id = trail_id
+        self.reason = reason
 
 
 class MissingCoordinates(Exception):
@@ -71,9 +117,9 @@ class MissingCoordinates(Exception):
 
     def __init__(self, trail_id: str) -> None:
         super().__init__(
-            f"trail {trail_id!r} has no latitude/longitude. The API stores them "
-            f"but does not serialise them on GET /api/v1/trails; the worker "
-            f"cannot poll a weather provider without them."
+            f"trail {trail_id!r} was listed without latitude/longitude, which "
+            f"contract section 1 requires; the worker cannot poll a weather "
+            f"provider without them and will not substitute a default."
         )
         self.trail_id = trail_id
 

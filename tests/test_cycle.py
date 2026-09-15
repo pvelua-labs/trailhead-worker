@@ -1,4 +1,4 @@
-"""Cycle-level behaviour: degradation, buffering, and the silent-idle alarm."""
+"""Cycle-level behaviour: degradation, buffering, and the silent-idle alarms."""
 
 from __future__ import annotations
 
@@ -8,8 +8,13 @@ from datetime import datetime, timezone
 import pytest
 
 from trailhead_worker.cycle import ObservationBuffer, PollingCycle
-from trailhead_worker.api_client import PostOutcome
-from trailhead_worker.models import Observation, Trail, WeatherReading
+from trailhead_worker.api_client import Catalogue, PostOutcome
+from trailhead_worker.models import (
+    Observation,
+    Trail,
+    TrailCondition,
+    WeatherReading,
+)
 from trailhead_worker.providers.base import ProviderError
 
 READING = WeatherReading(
@@ -19,6 +24,8 @@ READING = WeatherReading(
     temperature_c=14.5,
     snow_depth_cm=0.0,
 )
+
+DERIVED_AT = datetime(2026, 8, 10, 6, 0, 5, tzinfo=timezone.utc)
 
 
 class FakeProvider:
@@ -35,16 +42,17 @@ class FakeProvider:
 
 
 class FakeClient:
-    def __init__(self, trails, outcomes=None):
+    def __init__(self, trails, outcomes=None, malformed=None):
         self._trails = trails
         self._outcomes = outcomes or {}
+        self.malformed = malformed or []
         self.posts = []
         self.list_error: Exception | None = None
 
     async def list_trails(self):
         if self.list_error:
             raise self.list_error
-        return self._trails
+        return Catalogue(trails=self._trails, malformed=self.malformed)
 
     async def post_observation(self, trail_id, observation):
         self.posts.append((trail_id, observation))
@@ -52,10 +60,14 @@ class FakeClient:
         return outcome(len(self.posts)) if callable(outcome) else outcome
 
 
-def trail(trail_id="t_a", *, lat=51.5, lon=-1.2):
+def trail(trail_id="t_a", *, lat=51.5, lon=-1.2, derived_at=None):
     return Trail(
         id=trail_id, name="A", surface="dirt", elevation_m=10,
         latitude=lat, longitude=lon,
+        condition=TrailCondition(
+            status="unknown" if derived_at is None else "good",
+            derived_at=derived_at,
+        ),
     )
 
 
@@ -204,7 +216,7 @@ async def test_a_missing_ingest_endpoint_is_flagged_not_silently_skipped():
 
 
 async def test_trails_without_coordinates_are_counted_and_reported():
-    """The currently shipped API shape: no lat/lon on the read surface."""
+    """A contract section 1 violation: a trail listed with no lat/lon."""
     client = FakeClient([trail("t_a", lat=None, lon=None)])
     provider = FakeProvider()
     report = await PollingCycle(client, provider).run_once()
@@ -231,3 +243,99 @@ async def test_an_unreachable_api_degrades_instead_of_raising():
     assert report.trails_seen == 0
     assert report.failures
     assert report.wrote_nothing is False, "no trails seen is not a silent-idle cycle"
+
+
+# -- contract section 10 (2026-09-15): guarantees (w1) and (w2) ---------------
+
+
+async def test_a_malformed_catalogue_element_is_reported_and_the_rest_are_polled(
+    caplog,
+):
+    problem = "catalogue element 0 is malformed and was skipped: it has no id"
+    client = FakeClient([trail("t_b")], malformed=[problem])
+    with caplog.at_level(logging.ERROR):
+        report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.malformed_trails == 1
+    assert report.posted == 1
+    assert problem in report.failures
+    assert any(problem in r.message for r in caplog.records)
+
+
+async def test_a_trail_first_seen_this_cycle_does_not_raise_the_alarm():
+    client = FakeClient([trail("t_a")])
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.unobserved == [], "it has not had a full cycle yet"
+
+
+async def test_a_trail_still_underived_a_cycle_after_first_sight_is_an_error(caplog):
+    client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.REJECTED})
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    with caplog.at_level(logging.ERROR):
+        report = await cycle.run_once()
+
+    assert report.unobserved == ["t_a"]
+    errors = [r.message for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("t_a" in m and "rejected as malformed (422)" in m for m in errors), (
+        "the alarm names the trail and the worker's last outcome for it"
+    )
+
+
+async def test_the_underived_alarm_repeats_every_cycle_until_it_clears():
+    client = FakeClient([trail("t_a")])
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    assert (await cycle.run_once()).unobserved == ["t_a"]
+    assert (await cycle.run_once()).unobserved == ["t_a"]
+
+    client._trails = [trail("t_a", derived_at=DERIVED_AT)]
+    assert (await cycle.run_once()).unobserved == []
+
+
+async def test_a_derived_trail_never_raises_the_alarm():
+    client = FakeClient([trail("t_a", derived_at=DERIVED_AT)])
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    assert (await cycle.run_once()).unobserved == []
+
+
+async def test_a_trail_created_mid_run_gets_a_full_cycle_before_the_alarm():
+    """The v2 case: a trail created through the API, picked up by the worker unaided."""
+    client = FakeClient([trail("t_a", derived_at=DERIVED_AT)])
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    client._trails = [trail("t_a", derived_at=DERIVED_AT), trail("t_new")]
+    appeared = await cycle.run_once()
+    assert appeared.unobserved == []
+    assert ("t_new", Observation.from_reading(READING)) in client.posts, (
+        "a newly listed trail is polled in the cycle that first sees it"
+    )
+
+    assert (await cycle.run_once()).unobserved == ["t_new"], (
+        "still underived a full cycle later: the API never reflected the post"
+    )
+
+
+async def test_a_failed_listing_does_not_count_as_a_cycle_of_sight():
+    client = FakeClient([trail("t_a")])
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    client.list_error = RuntimeError("connection refused")
+    await cycle.run_once()
+    client.list_error = None
+
+    assert (await cycle.run_once()).unobserved == ["t_a"]
+
+
+async def test_a_restart_delays_the_alarm_rather_than_raising_it_early():
+    trails = [trail("t_a")]
+    restarted = PollingCycle(FakeClient(trails), FakeProvider())
+
+    assert (await restarted.run_once()).unobserved == []
