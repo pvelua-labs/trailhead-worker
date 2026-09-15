@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -13,11 +13,15 @@ from trailhead_worker.providers.open_meteo import OpenMeteoProvider, accumulate
 from conftest import BASE, hours_ending
 
 
-def provider_returning(payload, status: int = 200) -> OpenMeteoProvider:
+def provider_returning(
+    payload, status: int = 200, now: datetime = BASE
+) -> OpenMeteoProvider:
     transport = httpx.MockTransport(
         lambda request: httpx.Response(status, json=payload)
     )
-    return OpenMeteoProvider(httpx.AsyncClient(transport=transport))
+    return OpenMeteoProvider(
+        httpx.AsyncClient(transport=transport), clock=lambda: now
+    )
 
 
 async def test_accumulates_24h_and_72h_windows_separately(open_meteo_payload):
@@ -60,12 +64,44 @@ async def test_snow_depth_is_converted_from_metres_to_centimetres(open_meteo_pay
     assert reading.snow_depth_cm == 20.0
 
 
-async def test_forecast_hours_are_not_treated_as_observations(open_meteo_payload):
-    """The tail of an Open-Meteo response is forecast, filled with nulls.
+async def test_forecast_hours_after_now_are_not_treated_as_observations(
+    open_meteo_payload,
+):
+    """`/v1/forecast` fills the hours after the present with values, not nulls.
 
-    Taking the last row would stamp the observation with a future time and
-    count rain that has not fallen.
+    Taking the last complete row would stamp the observation days in the
+    future -- a 422 under contract section 3.2 -- and count rain that has not
+    fallen.
     """
+    past, ahead = 96, 72
+    precipitation = [0.0] * past + [50.0] * ahead
+    precipitation[past - 1] = 1.0
+    payload = open_meteo_payload(
+        hours=past + ahead,
+        precipitation=precipitation,
+        end=BASE + timedelta(hours=ahead),
+    )
+    reading = await provider_returning(payload, now=BASE).fetch(51.5, -1.2)
+
+    assert reading.observed_at == BASE
+    assert reading.precipitation_mm_24h == 1.0
+    assert reading.precipitation_mm_72h == 1.0
+
+
+async def test_the_current_hour_is_used_once_the_clock_has_reached_it(
+    open_meteo_payload,
+):
+    payload = open_meteo_payload(hours=96, end=BASE + timedelta(hours=1))
+    reading = await provider_returning(
+        payload, now=BASE + timedelta(minutes=10)
+    ).fetch(51.5, -1.2)
+
+    assert reading.observed_at == BASE
+
+
+async def test_an_incomplete_current_hour_falls_back_to_the_last_complete_one(
+    open_meteo_payload,
+):
     hours = 96
     precipitation = [0.0] * (hours - 3) + [50.0, None, None]
     temperature = [14.5] * (hours - 3) + [14.5, None, None]
@@ -82,8 +118,14 @@ async def test_forecast_hours_are_not_treated_as_observations(open_meteo_payload
         tzinfo=timezone.utc
     )
     assert reading.observed_at == expected
-    # The 50 mm at the last complete hour counts; the null forecast hours do not.
+    # The 50 mm at the last complete hour counts; the incomplete hours do not.
     assert reading.precipitation_mm_24h == 50.0
+
+
+async def test_a_response_entirely_in_the_future_is_an_error(open_meteo_payload):
+    payload = open_meteo_payload(hours=4, end=BASE + timedelta(hours=100))
+    with pytest.raises(ProviderError):
+        await provider_returning(payload, now=BASE).fetch(51.5, -1.2)
 
 
 async def test_missing_hours_count_as_no_rain_rather_than_failing(open_meteo_payload):
