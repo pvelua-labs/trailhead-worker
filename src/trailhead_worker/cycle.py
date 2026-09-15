@@ -90,7 +90,7 @@ class PollingCycle:
         self._provider = provider
         self._buffer = buffer if buffer is not None else ObservationBuffer()
         # The newest observed_at this worker has successfully landed per trail.
-        # Guards the replay hazard documented on `_deliver`.
+        # Guards the replay documented on `_is_superseded`.
         self._latest_landed: dict[str, datetime] = {}
         # Successful catalogue reads so far, the listing in which each trail was
         # first seen, and what last happened when the worker tried to observe it.
@@ -180,14 +180,16 @@ class PollingCycle:
     def _is_superseded(self, trail_id: str, observation: Observation) -> bool:
         """True if a newer reading for this trail has already landed.
 
-        The API derives a trail's condition from the observation it was just
-        sent, not from the newest one it holds. So re-posting a buffered
-        reading after a newer one has landed does not merely waste a call --
-        it moves the trail's condition backwards onto older weather, stamps it
-        with a current `derived_at`, and the read surface then reports it with
-        `stale: false`. Verified against a running API: a trail reading `good`
-        went to `impassable` on a six-hour-old reading, and stayed there,
-        because the corrective re-post is idempotent and derives nothing.
+        Since contract section 4.1 was settled (option B, 2026-09-15) the API
+        derives only from the newest `observed_at` it holds for a trail, so an
+        older reading is stored and answered 201 with the standing condition --
+        it can no longer move a condition backwards. Dropping it is still right,
+        since it is a write that can change nothing, but it is no longer what
+        keeps conditions correct.
+
+        Under the rule B replaced (derive from the last observation posted) it
+        was: verified against a running API, a trail reading `good` went to
+        `impassable` on a six-hour-old reading and stayed there.
 
         Dropping the reading loses nothing: a newer observation for the same
         trail has already superseded it.

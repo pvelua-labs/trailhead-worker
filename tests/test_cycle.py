@@ -135,11 +135,11 @@ async def test_failed_posts_are_buffered_and_retried_next_cycle():
 
 
 async def test_a_buffered_reading_is_dropped_once_a_newer_one_has_landed():
-    """The API derives from the observation just posted, not the newest it holds.
+    """A replay of an older reading is a write that can change nothing.
 
-    Replaying an older buffered reading after a newer one landed would move the
-    trail's condition backwards onto stale weather and stamp it `stale: false`.
-    Reproduced against a live API before this guard existed.
+    Under contract section 4.1 (option B) the API ignores it for derivation.
+    Before B, replaying it moved the trail's condition backwards onto stale
+    weather and stamped it `stale: false` -- reproduced against a live API.
     """
     older = Observation.from_reading(
         WeatherReading(
