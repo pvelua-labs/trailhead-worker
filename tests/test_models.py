@@ -74,7 +74,7 @@ def test_trail_parses_coordinates_when_the_api_serialises_them():
 
 
 def test_trail_without_coordinates_raises_rather_than_defaulting():
-    """The current shipped API shape. It must fail loudly, not poll (0, 0)."""
+    """A contract section 1 violation. It must fail loudly, not poll (0, 0)."""
     trail = Trail.from_api(
         {
             "id": "t_ridgeway",

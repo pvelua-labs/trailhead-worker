@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from enum import Enum
 
 import httpx
 
-from trailhead_worker.models import Observation, Trail
+from trailhead_worker.models import MalformedTrail, Observation, Trail
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,14 @@ class PostOutcome(Enum):
     FAILED = "failed"              # 5xx or transport, after retries
 
 
+@dataclass(frozen=True)
+class Catalogue:
+    """One read of `GET /api/v1/trails`: the usable trails, and what was skipped."""
+
+    trails: list[Trail]
+    malformed: list[str]
+
+
 class TrailheadClient:
     def __init__(
         self,
@@ -49,11 +58,31 @@ class TrailheadClient:
         self._backoff_base = backoff_base_seconds
         self._sleep = sleep
 
-    async def list_trails(self) -> list[Trail]:
-        """Fetch the catalogue. The API owns it; the worker never caches it to disk."""
+    async def list_trails(self) -> Catalogue:
+        """Fetch the catalogue. The API owns it; the worker never caches it to disk.
+
+        One malformed element is skipped and described, never allowed to fail
+        the whole read -- contract section 10 (2026-09-15), guarantee (w1).
+        Discovery of new trails rides on this call, so a single bad element
+        must not hide every other trail. A response with no `trails` list still
+        raises: that is not one bad trail, it is no catalogue at all.
+        """
         response = await self._client.get(f"{self._base_url}/api/v1/trails")
         response.raise_for_status()
-        return [Trail.from_api(item) for item in response.json()["trails"]]
+
+        trails: list[Trail] = []
+        malformed: list[str] = []
+        for position, item in enumerate(response.json()["trails"]):
+            try:
+                trails.append(Trail.from_api(item))
+            except MalformedTrail as exc:
+                where = (
+                    f"trail {exc.trail_id!r}"
+                    if exc.trail_id
+                    else f"catalogue element {position}"
+                )
+                malformed.append(f"{where} is malformed and was skipped: {exc.reason}")
+        return Catalogue(trails=trails, malformed=malformed)
 
     async def post_observation(
         self, trail_id: str, observation: Observation
