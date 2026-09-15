@@ -7,6 +7,7 @@ this module knows the provider's name or its field spellings.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -19,6 +20,10 @@ ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 # 72 h of history, plus the current hour. Open-Meteo counts `past_days` in whole
 # days, so 4 covers a 72 h window regardless of what time of day we ask.
 PAST_DAYS = 4
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _parse_hour(stamp: str) -> datetime:
@@ -50,24 +55,37 @@ def accumulate(
 
 
 def _latest_complete_hour(
-    times: list[str], series: list[list[float | None]]
+    times: list[str], series: list[list[float | None]], now: datetime
 ) -> int:
-    """Index of the most recent hour where every series has a value.
+    """Index of the most recent hour at or before `now` where every series has a value.
 
-    Open-Meteo returns forecast hours beyond the present filled with nulls, so
-    the last row is not the current observation. Taking it would post a reading
-    for a time that has not happened yet.
+    `/v1/forecast` returns 168 forecast hours from 0:00 today, and those hours
+    carry model values, not nulls. The last complete row is therefore days
+    ahead of the present, and contract section 3.2 rejects an `observed_at`
+    more than 5 minutes in the future with a 422 -- every post would be refused
+    and no trail would ever be derived. The clock decides where the present is,
+    not the shape of the data.
     """
     for index in reversed(range(len(times))):
+        if _parse_hour(times[index]) > now:
+            continue
         if all(s[index] is not None for s in series):
             return index
-    raise ProviderError("no hour in the response has a complete set of readings")
+    raise ProviderError(
+        f"no hour at or before {now.isoformat()} has a complete set of readings"
+    )
 
 
 class OpenMeteoProvider:
-    def __init__(self, client: httpx.AsyncClient, endpoint: str = ENDPOINT) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: str = ENDPOINT,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
         self._client = client
         self._endpoint = endpoint
+        self._clock = clock
 
     async def fetch(self, latitude: float, longitude: float) -> WeatherReading:
         params = {
@@ -86,10 +104,10 @@ class OpenMeteoProvider:
         except ValueError as exc:
             raise ProviderError(f"open-meteo returned invalid JSON: {exc}") from exc
 
-        return self._to_reading(payload)
+        return self._to_reading(payload, self._clock())
 
     @staticmethod
-    def _to_reading(payload: dict) -> WeatherReading:
+    def _to_reading(payload: dict, now: datetime) -> WeatherReading:
         try:
             hourly = payload["hourly"]
             times = hourly["time"]
@@ -102,7 +120,9 @@ class OpenMeteoProvider:
         if not times:
             raise ProviderError("open-meteo returned an empty series")
 
-        index = _latest_complete_hour(times, [precipitation, temperature, snow_depth])
+        index = _latest_complete_hour(
+            times, [precipitation, temperature, snow_depth], now
+        )
         observed_at = _parse_hour(times[index])
 
         # Only hours up to and including the observation count towards rainfall;
