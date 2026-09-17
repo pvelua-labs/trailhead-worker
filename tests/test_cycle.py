@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from trailhead_worker.cycle import ObservationBuffer, PollingCycle
-from trailhead_worker.api_client import Catalogue, PostOutcome
+from trailhead_worker.api_client import Catalogue, ForecastOutcome, PostOutcome
 from trailhead_worker.models import (
+    Forecast,
+    ForecastDay,
     Observation,
     Trail,
     TrailCondition,
@@ -28,11 +30,41 @@ READING = WeatherReading(
 DERIVED_AT = datetime(2026, 8, 10, 6, 0, 5, tzinfo=timezone.utc)
 
 
+def a_forecast(retrieved_at=datetime(2026, 8, 10, 6, 5, tzinfo=timezone.utc)):
+    return Forecast(
+        retrieved_at=retrieved_at,
+        days=(
+            ForecastDay(
+                date=date(2026, 8, 11),
+                precipitation_mm=10.8,
+                precipitation_probability_max_pct=100,
+                temperature_min_c=11.0,
+                temperature_max_c=13.4,
+                snowfall_cm=0.0,
+            ),
+        ),
+    )
+
+
+FORECAST = a_forecast()
+
+
 class FakeProvider:
-    def __init__(self, reading=READING, error: Exception | None = None):
+    def __init__(
+        self,
+        reading=READING,
+        error: Exception | None = None,
+        forecasts=None,
+        forecast_error: Exception | None = None,
+    ):
         self.reading = reading
         self.error = error
         self.calls = []
+        # A list, so a test can prove the next cycle fetched a FRESH forecast
+        # rather than replaying one. The last entry repeats once exhausted.
+        self.forecasts = list(forecasts) if forecasts else [FORECAST]
+        self.forecast_error = forecast_error
+        self.forecast_calls = []
 
     async def fetch(self, latitude, longitude):
         self.calls.append((latitude, longitude))
@@ -40,13 +72,21 @@ class FakeProvider:
             raise self.error
         return self.reading
 
+    async def fetch_forecast(self, latitude, longitude):
+        self.forecast_calls.append((latitude, longitude))
+        if self.forecast_error:
+            raise self.forecast_error
+        return self.forecasts.pop(0) if len(self.forecasts) > 1 else self.forecasts[0]
+
 
 class FakeClient:
-    def __init__(self, trails, outcomes=None, malformed=None):
+    def __init__(self, trails, outcomes=None, malformed=None, forecast_outcomes=None):
         self._trails = trails
         self._outcomes = outcomes or {}
+        self._forecast_outcomes = forecast_outcomes or {}
         self.malformed = malformed or []
         self.posts = []
+        self.forecasts = []
         self.list_error: Exception | None = None
 
     async def list_trails(self):
@@ -58,6 +98,11 @@ class FakeClient:
         self.posts.append((trail_id, observation))
         outcome = self._outcomes.get(trail_id, PostOutcome.CREATED)
         return outcome(len(self.posts)) if callable(outcome) else outcome
+
+    async def post_forecast(self, trail_id, forecast):
+        self.forecasts.append((trail_id, forecast))
+        outcome = self._forecast_outcomes.get(trail_id, ForecastOutcome.REPLACED)
+        return outcome(len(self.forecasts)) if callable(outcome) else outcome
 
 
 def trail(trail_id="t_a", *, lat=51.5, lon=-1.2, derived_at=None):
@@ -339,3 +384,86 @@ async def test_a_restart_delays_the_alarm_rather_than_raising_it_early():
     restarted = PollingCycle(FakeClient(trails), FakeProvider())
 
     assert (await restarted.run_once()).unobserved == []
+
+
+# -- contract section 9.2 and guarantee (w3): the forecast surface -------------
+
+
+async def test_each_trail_gets_a_forecast_alongside_its_observation():
+    client = FakeClient([trail("t_a"), trail("t_b")])
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.forecasts_replaced == 2
+    assert [tid for tid, _ in client.forecasts] == ["t_a", "t_b"]
+    assert report.posted == 2, "observations still go out as before"
+
+
+async def test_a_failed_forecast_is_never_buffered_or_replayed():
+    """Guarantee (w3): drop it, and send a freshly fetched one next cycle.
+
+    Replaying an old forecast body a cycle later could only move a trail's
+    forecast backwards, since `retrieved_at` orders whole-body replacements.
+    """
+    fresher = a_forecast(datetime(2026, 8, 10, 7, 5, tzinfo=timezone.utc))
+    provider = FakeProvider(forecasts=[FORECAST, fresher])
+    client = FakeClient(
+        [trail("t_a")], forecast_outcomes={"t_a": ForecastOutcome.FAILED}
+    )
+    buffer = ObservationBuffer()
+    cycle = PollingCycle(client, provider, buffer)
+
+    first = await cycle.run_once()
+    assert first.forecast_failures == 1
+    assert len(buffer) == 0, "the observation buffer never holds a forecast"
+
+    client._forecast_outcomes = {}
+    second = await cycle.run_once()
+
+    assert second.forecasts_replaced == 1
+    assert len(provider.forecast_calls) == 2, "the next cycle fetches a fresh one"
+    assert client.forecasts[-1][1] is fresher, "the retry sends the fresh forecast"
+    assert client.forecasts[-1][1].retrieved_at > FORECAST.retrieved_at
+
+
+async def test_a_forecast_provider_failure_does_not_stop_the_observation():
+    provider = FakeProvider(forecast_error=ProviderError("daily series unusable"))
+    client = FakeClient([trail("t_a")])
+    report = await PollingCycle(client, provider).run_once()
+
+    assert report.forecast_failures == 1
+    assert report.posted == 1, "the observation is independent of the forecast"
+    assert client.forecasts == []
+    assert any("forecast" in f for f in report.failures)
+
+
+async def test_a_rejected_forecast_is_counted_as_a_failure():
+    """A 422 means the worker built a body (w4) forbids -- a worker bug."""
+    client = FakeClient(
+        [trail("t_a")], forecast_outcomes={"t_a": ForecastOutcome.REJECTED}
+    )
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.forecast_failures == 1
+    assert report.forecasts_replaced == 0
+    assert any("rejected" in f for f in report.failures)
+
+
+async def test_a_not_newer_forecast_is_not_a_failure():
+    """Contract 9.2: a 200 means stored and unchanged, which is a healthy answer."""
+    client = FakeClient(
+        [trail("t_a")], forecast_outcomes={"t_a": ForecastOutcome.NOT_NEWER}
+    )
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.forecasts_not_newer == 1
+    assert report.forecast_failures == 0
+    assert report.failures == []
+
+
+async def test_a_trail_without_coordinates_gets_no_forecast_call_either():
+    provider = FakeProvider()
+    client = FakeClient([trail("t_a", lat=None, lon=None)])
+    await PollingCycle(client, provider).run_once()
+
+    assert provider.forecast_calls == []
+    assert client.forecasts == []

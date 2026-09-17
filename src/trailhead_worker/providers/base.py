@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from trailhead_worker.models import WeatherReading
+from trailhead_worker.models import Forecast, WeatherReading
 
 
 class ProviderError(Exception):
@@ -24,4 +24,14 @@ class ProviderError(Exception):
 class WeatherProvider(Protocol):
     async def fetch(self, latitude: float, longitude: float) -> WeatherReading:
         """Return the current reading for a point, in the contract's units."""
+        ...
+
+    async def fetch_forecast(self, latitude: float, longitude: float) -> Forecast:
+        """Return the per-day forecast for a point, in the contract's units.
+
+        Only days the contract accepts (section 9.2): complete days, tomorrow
+        onward, unique dates, at most `MAX_FORECAST_DAYS`. Raising
+        `ProviderError` when none qualify is correct -- a forecast the API would
+        refuse is not worth sending.
+        """
         ...
