@@ -294,3 +294,18 @@ async def test_a_forecast_response_missing_daily_fields_is_a_provider_error():
         await provider_returning({"daily": {"time": ["2026-08-11"]}}).fetch_forecast(
             51.5, -1.2
         )
+
+
+async def test_the_probability_is_an_integer_even_if_the_provider_sends_a_float():
+    """The API's field is a strict integer 0-100; a float would be a 422.
+
+    Open-Meteo sends integers today, but nothing in its response guarantees
+    that, and the worker must not turn a provider quirk into a body the API
+    refuses.
+    """
+    payload = daily_payload(days=2, probability=[80.0, 55.0])
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    value = forecast.days[0].precipitation_probability_max_pct
+    assert value == 55
+    assert isinstance(value, int)
