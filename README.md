@@ -44,8 +44,11 @@ post is dropped rather than buffered, because a forecast is a whole-body
 replacement and replaying an old one could only move a trail's forecast
 backwards.
 
-As of 2026-09-17 the forecast halves of both services are built and tested, but
-have not yet run against each other.
+**The two services' forecast halves ran together on 2026-09-17.** The worker
+posted a 14-day forecast (`201`), the API derived a status per day and served
+them back sorted by date, a newer `retrieved_at` replaced the held forecast, and
+the trail's own `condition` was byte-identical either side of a forecast post —
+a forecast never touches the current condition.
 
 The contract, the design and the run evidence live in ENGRAM, not in this
 repository.
