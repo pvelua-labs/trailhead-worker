@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -294,6 +295,51 @@ async def test_a_forecast_response_missing_daily_fields_is_a_provider_error():
         await provider_returning({"daily": {"time": ["2026-08-11"]}}).fetch_forecast(
             51.5, -1.2
         )
+
+
+async def test_a_negative_precipitation_total_is_dropped_not_sent(caplog):
+    """The API refuses a negative measurement with a 422, which the worker would
+    log as a (w4) violation -- and (w4) covers shape, not values. Drop it here."""
+    payload = daily_payload(days=3, precipitation=[1.0, -5.0, 2.0])
+    with caplog.at_level(logging.WARNING):
+        forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert [d.date for d in forecast.days] == [TODAY + timedelta(days=2)]
+    assert any("negative" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_probability_outside_0_to_100_is_dropped_not_sent():
+    payload = daily_payload(days=3, probability=[80, 101, 80])
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert [d.date for d in forecast.days] == [TODAY + timedelta(days=2)]
+
+
+async def test_a_negative_snowfall_total_is_dropped_not_sent():
+    payload = daily_payload(days=3, snowfall=[0.0, -1.0, 0.0])
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert [d.date for d in forecast.days] == [TODAY + timedelta(days=2)]
+
+
+async def test_a_sub_zero_temperature_is_kept_because_cold_is_not_a_bad_value():
+    """The one thing this check must not do: discard winter.
+
+    A negative measurement is wrong for rain and snowfall, and entirely ordinary
+    for temperature -- these are exactly the days a walker wants to know about.
+    """
+    payload = daily_payload(days=2, tmin=[-11.0, -8.0], tmax=[-3.0, -1.5])
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert len(forecast.days) == 1
+    assert forecast.days[0].temperature_min_c == -8.0
+    assert forecast.days[0].temperature_max_c == -1.5
+
+
+async def test_a_forecast_with_every_day_out_of_range_is_a_provider_error():
+    payload = daily_payload(days=3, probability=[101, 101, 101])
+    with pytest.raises(ProviderError):
+        await provider_returning(payload).fetch_forecast(51.5, -1.2)
 
 
 async def test_the_probability_is_an_integer_even_if_the_provider_sends_a_float():

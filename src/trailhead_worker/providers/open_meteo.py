@@ -7,6 +7,7 @@ this module knows the provider's name or its field spellings.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import date as date_type, datetime, timedelta, timezone
 
@@ -19,6 +20,8 @@ from trailhead_worker.models import (
     WeatherReading,
 )
 from trailhead_worker.providers.base import ProviderError
+
+logger = logging.getLogger(__name__)
 
 ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 
@@ -68,6 +71,31 @@ def accumulate(
         if window_start < moment <= now:
             total += value
     return round(total, 2)
+
+
+def _unusable(precipitation: float, probability: int, snowfall: float) -> str | None:
+    """Why this day's values cannot be sent, or None if they can.
+
+    Contract guarantee (w4) constrains a forecast's SHAPE -- completeness, count,
+    uniqueness, dates -- and says nothing about the RANGE of the numbers inside
+    it. The API rejects a negative measurement or a probability outside 0-100
+    with a 422, which the worker would then log as a (w4) violation: the right
+    alarm with the wrong explanation, since (w4) does not cover values. So a
+    number the API would refuse is dropped here instead, at the point the
+    provider's data enters the worker.
+
+    TEMPERATURE IS DELIBERATELY EXEMT FROM "negative is wrong": a sub-zero
+    reading is ordinary weather in the places this serves, not a bad
+    measurement, and rejecting it would discard exactly the days a walker most
+    wants to know about.
+    """
+    if precipitation < 0:
+        return f"precipitation_sum {precipitation} is negative"
+    if snowfall < 0:
+        return f"snowfall_sum {snowfall} is negative"
+    if not 0 <= probability <= 100:
+        return f"precipitation_probability_max {probability} is outside 0-100"
+    return None
 
 
 def _latest_complete_hour(
@@ -188,16 +216,30 @@ class OpenMeteoProvider:
                 raise ProviderError(f"open-meteo daily date {stamp!r}: {exc}") from exc
             if day <= today or day in seen:
                 continue
+            try:
+                precipitation = float(values[0])
+                probability = int(values[1])
+                minimum, maximum = float(values[2]), float(values[3])
+                snowfall = float(values[4])
+            except (TypeError, ValueError) as exc:
+                raise ProviderError(
+                    f"open-meteo daily values for {day}: {exc}"
+                ) from exc
+
+            reason = _unusable(precipitation, probability, snowfall)
+            if reason is not None:
+                logger.warning("dropping forecast day %s: %s", day, reason)
+                continue
+
             seen.add(day)
-            precipitation, probability, minimum, maximum, snowfall = values
             days.append(
                 ForecastDay(
                     date=day,
-                    precipitation_mm=float(precipitation),
-                    precipitation_probability_max_pct=int(probability),
-                    temperature_min_c=float(minimum),
-                    temperature_max_c=float(maximum),
-                    snowfall_cm=float(snowfall),
+                    precipitation_mm=precipitation,
+                    precipitation_probability_max_pct=probability,
+                    temperature_min_c=minimum,
+                    temperature_max_c=maximum,
+                    snowfall_cm=snowfall,
                 )
             )
 
