@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -136,6 +137,20 @@ def test_a_forecast_day_never_carries_a_status():
         "temperature_max_c",
         "snowfall_cm",
     }
+
+
+def test_the_probability_is_a_json_integer_not_a_float():
+    """The API's field is a strict integer 0-100, so 100.0 would be a 422.
+
+    Dict equality cannot catch this, because `100 == 100.0` in Python -- the
+    assertion has to be on the type and on what json.dumps actually emits.
+    """
+    body = forecast_day().to_body()
+    probability = body["precipitation_probability_max_pct"]
+
+    assert isinstance(probability, int)
+    assert not isinstance(probability, bool), "a bool is an int, and is not this"
+    assert '"precipitation_probability_max_pct": 100' in json.dumps(body)
 
 
 def test_retrieved_at_uses_a_z_suffix_like_every_other_timestamp():
