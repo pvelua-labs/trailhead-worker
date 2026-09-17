@@ -27,15 +27,25 @@ uv run --extra dev pytest                   # tests
 | `cycle.py` | one polling pass, buffering, degradation |
 | `runner.py` | wiring and the interval loop |
 
-## Not yet working end to end
+## Status
 
-Two things on the `trailhead-api` side gate a live cycle:
+**Phase 1 ran end to end on 2026-09-15** against a live `trailhead-api` (API
+`fea0dfb`, worker `694209e`). A trail created through `POST /api/v1/trails` was
+picked up by the worker with nobody intervening, and derived `muddy` from real
+weather within one poll interval. Both of the gaps this section used to
+describe — ingest not deployed, and coordinates missing from the read
+surface — are closed.
 
-1. **Ingest is not deployed.** `POST /api/v1/trails/{id}/observations` returns the
-   router's 404. The client tells that apart from the contract's "unknown trail"
-   404 and raises the alarm rather than skipping quietly.
-2. **Coordinates are not serialised.** `GET /api/v1/trails` omits `latitude` and
-   `longitude`, which are the input to the weather call. A contract change has been
-   proposed and is awaiting agreement.
+Each cycle the worker now also sends a **per-day forecast** (API Contract §9.2):
+complete days only, tomorrow onward, unique UTC dates, at most 15. Asking
+Open-Meteo for 16 days returns an all-null 16th row and today is excluded, so 14
+days is the usual yield — 15 is a maximum, not an expectation. A failed forecast
+post is dropped rather than buffered, because a forecast is a whole-body
+replacement and replaying an old one could only move a trail's forecast
+backwards.
 
-Everything else is built and tested against fixtures, and works the moment those land.
+As of 2026-09-17 the forecast halves of both services are built and tested, but
+have not yet run against each other.
+
+The contract, the design and the run evidence live in ENGRAM, not in this
+repository.
