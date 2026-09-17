@@ -9,7 +9,12 @@ worker reports facts about weather (contract section 3).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timezone
+
+# Contract section 9.2: the API rejects a forecast carrying more than this.
+# It is a maximum, not an expectation -- Open-Meteo yields 14 complete future
+# days today, because its 16th row is all-null and today is excluded.
+MAX_FORECAST_DAYS = 15
 
 
 def to_iso_z(moment: datetime) -> str:
@@ -162,4 +167,54 @@ class Observation:
             "precipitation_mm_72h": self.precipitation_mm_72h,
             "temperature_c": self.temperature_c,
             "snow_depth_cm": self.snow_depth_cm,
+        }
+
+
+@dataclass(frozen=True)
+class ForecastDay:
+    """One day of a forecast: contract section 9.2.
+
+    Every field is one the provider actually returns, and all are required --
+    the API rejects a day missing any of them, so an incomplete day is never
+    built rather than built and refused. There is no status here and never will
+    be: the API derives a status per day (section 9.4), the worker sends facts.
+    """
+
+    date: date_type
+    precipitation_mm: float
+    precipitation_probability_max_pct: int
+    temperature_min_c: float
+    temperature_max_c: float
+    snowfall_cm: float
+
+    def to_body(self) -> dict:
+        return {
+            "date": self.date.isoformat(),
+            "precipitation_mm": self.precipitation_mm,
+            "precipitation_probability_max_pct": self.precipitation_probability_max_pct,
+            "temperature_min_c": self.temperature_min_c,
+            "temperature_max_c": self.temperature_max_c,
+            "snowfall_cm": self.snowfall_cm,
+        }
+
+
+@dataclass(frozen=True)
+class Forecast:
+    """One whole forecast for one trail: the POST body of contract section 9.2.
+
+    `retrieved_at` is the instant the worker fetched this from the provider, and
+    it is the API's ordering key -- a newer one replaces the trail's whole
+    forecast, an older one changes nothing. It is deliberately NOT section 3.1's
+    `fetched_at`, which is provenance on the observation surface and from which
+    no rule may derive. Open-Meteo publishes no model run or issue time (section
+    10, 2026-09-17), so the fetch instant is the only ordering key available.
+    """
+
+    retrieved_at: datetime
+    days: tuple[ForecastDay, ...]
+
+    def to_body(self) -> dict:
+        return {
+            "retrieved_at": to_iso_z(self.retrieved_at),
+            "days": [day.to_body() for day in self.days],
         }

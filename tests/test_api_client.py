@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import httpx
 
-from trailhead_worker.api_client import PostOutcome, TrailheadClient
+from trailhead_worker.api_client import ForecastOutcome, PostOutcome, TrailheadClient
 
 OBSERVED_AT = datetime(2026, 8, 10, 6, 0, tzinfo=timezone.utc)
 
@@ -229,3 +229,130 @@ async def test_an_unparseable_derived_at_makes_the_element_malformed():
 
     assert [t.id for t in catalogue.trails] == ["t_b"]
     assert "'t_a'" in catalogue.malformed[0]
+
+
+# -- contract section 9.2: the forecast surface --------------------------------
+
+
+def forecast():
+    from trailhead_worker.models import Forecast, ForecastDay
+
+    return Forecast(
+        retrieved_at=datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc),
+        days=(
+            ForecastDay(
+                date=date(2026, 8, 11),
+                precipitation_mm=10.8,
+                precipitation_probability_max_pct=100,
+                temperature_min_c=11.0,
+                temperature_max_c=13.4,
+                snowfall_cm=0.0,
+            ),
+        ),
+    )
+
+
+async def test_forecast_201_replaced_the_trails_forecast():
+    client = client_for(lambda r: httpx.Response(201, json={"trail_id": "t_a"}))
+    assert (
+        await client.post_forecast("t_a", forecast()) is ForecastOutcome.REPLACED
+    )
+
+
+async def test_forecast_200_means_not_newer_and_nothing_changed():
+    """Contract 9.2: an older retrieved_at, or a repeat, is 200."""
+    client = client_for(lambda r: httpx.Response(200, json={"trail_id": "t_a"}))
+    assert (
+        await client.post_forecast("t_a", forecast()) is ForecastOutcome.NOT_NEWER
+    )
+
+
+async def test_forecast_404_with_the_contract_body_is_an_unknown_trail():
+    client = client_for(lambda r: httpx.Response(404, json={"detail": "unknown trail"}))
+    assert (
+        await client.post_forecast("t_a", forecast()) is ForecastOutcome.UNKNOWN_TRAIL
+    )
+
+
+async def test_forecast_404_from_the_router_is_reported_as_a_missing_endpoint():
+    client = client_for(lambda r: httpx.Response(404, json={"detail": "Not Found"}))
+    assert (
+        await client.post_forecast("t_a", forecast())
+        is ForecastOutcome.NO_SUCH_ENDPOINT
+    )
+
+
+async def test_forecast_422_is_dropped_without_retrying(caplog):
+    """A 422 here is a (w4) violation: the worker built a body the contract forbids."""
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(422, json={"detail": "date is not after today"})
+
+    client = client_for(handler)
+    assert await client.post_forecast("t_a", forecast()) is ForecastOutcome.REJECTED
+    assert len(attempts) == 1, "retrying a malformed body cannot help"
+
+
+async def test_forecast_5xx_is_retried_and_then_succeeds():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) < 3:
+            return httpx.Response(503)
+        return httpx.Response(201, json={})
+
+    client = client_for(handler)
+    assert await client.post_forecast("t_a", forecast()) is ForecastOutcome.REPLACED
+    assert len(attempts) == 3
+
+
+async def test_persistent_5xx_on_a_forecast_gives_up_after_max_attempts():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(500)
+
+    client = client_for(handler, max_attempts=3)
+    assert await client.post_forecast("t_a", forecast()) is ForecastOutcome.FAILED
+    assert len(attempts) == 3
+
+
+async def test_the_forecast_url_matches_the_contract():
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        return httpx.Response(201, json={})
+
+    client = client_for(handler)
+    await client.post_forecast("t_ridgeway", forecast())
+    assert seen["url"] == "http://api.test/api/v1/trails/t_ridgeway/forecast"
+
+
+async def test_the_posted_forecast_body_matches_the_contract():
+    captured = {}
+
+    def handler(request):
+        captured.update(__import__("json").loads(request.content))
+        return httpx.Response(201, json={})
+
+    client = client_for(handler)
+    await client.post_forecast("t_ridgeway", forecast())
+
+    assert captured == {
+        "retrieved_at": "2026-08-10T18:00:00Z",
+        "days": [
+            {
+                "date": "2026-08-11",
+                "precipitation_mm": 10.8,
+                "precipitation_probability_max_pct": 100,
+                "temperature_min_c": 11.0,
+                "temperature_max_c": 13.4,
+                "snowfall_cm": 0.0,
+            }
+        ],
+    }

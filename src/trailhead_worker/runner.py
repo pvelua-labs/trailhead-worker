@@ -37,9 +37,11 @@ async def run_forever(settings: Settings | None = None) -> None:
             try:
                 report = await cycle.run_once()
                 logger.info(
-                    "cycle complete: %d posted, %d already recorded, %d trails seen",
+                    "cycle complete: %d posted, %d already recorded, "
+                    "%d forecasts replaced, %d trails seen",
                     report.posted,
                     report.already_recorded,
+                    report.forecasts_replaced,
                     report.trails_seen,
                 )
             except Exception:  # noqa: BLE001 - a cycle must never kill the loop

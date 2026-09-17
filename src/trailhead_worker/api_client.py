@@ -15,7 +15,7 @@ from enum import Enum
 
 import httpx
 
-from trailhead_worker.models import MalformedTrail, Observation, Trail
+from trailhead_worker.models import Forecast, MalformedTrail, Observation, Trail
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,17 @@ class PostOutcome(Enum):
     UNKNOWN_TRAIL = "unknown"      # 404 with the contract's body
     REJECTED = "rejected"          # 422, malformed -- retrying cannot help
     NO_SUCH_ENDPOINT = "no_route"  # 404 from the router: ingest is not deployed
+    FAILED = "failed"              # 5xx or transport, after retries
+
+
+class ForecastOutcome(Enum):
+    """Contract section 9.2's status codes for a forecast post."""
+
+    REPLACED = "replaced"          # 201, newer: replaced the trail's forecast
+    NOT_NEWER = "not_newer"        # 200, not newer or a repeat: changed nothing
+    UNKNOWN_TRAIL = "unknown"      # 404 with the contract's body
+    REJECTED = "rejected"          # 422, a (w4) violation -- a worker bug
+    NO_SUCH_ENDPOINT = "no_route"  # 404 from the router: not deployed
     FAILED = "failed"              # 5xx or transport, after retries
 
 
@@ -143,22 +154,30 @@ class TrailheadClient:
         return None  # retry: unknown codes are not a reason to lose the reading
 
     @staticmethod
-    def _classify_404(trail_id: str, response: httpx.Response) -> PostOutcome:
+    def _detail(response: httpx.Response) -> object:
+        """The body's `detail`, or the raw text when the body is not JSON."""
+        try:
+            return response.json().get("detail", "")
+        except ValueError:
+            return response.text
+
+    @classmethod
+    def _is_unknown_trail(cls, response: httpx.Response) -> bool:
+        detail = cls._detail(response)
+        return isinstance(detail, str) and detail.strip().lower() == UNKNOWN_TRAIL_DETAIL
+
+    @classmethod
+    def _classify_404(cls, trail_id: str, response: httpx.Response) -> PostOutcome:
         """Tell 'unknown trail' apart from 'the endpoint does not exist'.
 
         The contract says a 404 means an unknown trail, and that the worker
         should skip it and carry on. That is right -- but only for the contract's
-        404. `trailhead-api` has not implemented ingest yet, so every POST
-        currently returns the router's 404. Treating that as "skip this trail"
-        would make the worker skip every trail on every cycle while logging
-        nothing worse than a notice, and report itself healthy throughout.
+        404. A 404 from the router instead means the endpoint is not deployed,
+        and treating that as "skip this trail" would make the worker skip every
+        trail on every cycle while logging nothing worse than a notice, and
+        report itself healthy throughout.
         """
-        try:
-            detail = response.json().get("detail", "")
-        except ValueError:
-            detail = response.text
-
-        if isinstance(detail, str) and detail.strip().lower() == UNKNOWN_TRAIL_DETAIL:
+        if cls._is_unknown_trail(response):
             logger.info("trail %s is unknown to the API; skipping it", trail_id)
             return PostOutcome.UNKNOWN_TRAIL
 
@@ -167,9 +186,94 @@ class TrailheadClient:
             "the router, not the contract's 'unknown trail'. The ingest endpoint is "
             "not deployed.",
             trail_id,
-            detail,
+            cls._detail(response),
         )
         return PostOutcome.NO_SUCH_ENDPOINT
+
+    async def post_forecast(self, trail_id: str, forecast: Forecast) -> ForecastOutcome:
+        """Post one whole forecast, retrying 5xx and transport errors.
+
+        Contract section 9.2. The body replaces the trail's whole forecast when
+        its `retrieved_at` is newer than the one held, so a retry is safe: the
+        same body posted twice is a duplicate and changes nothing.
+
+        The caller must NOT buffer a failure for a later cycle -- see (w3) in
+        section 10. Retrying *this* body within the call is fine; replaying it a
+        cycle later is not, because by then a newer forecast may have landed.
+        """
+        url = f"{self._base_url}/api/v1/trails/{trail_id}/forecast"
+        body = forecast.to_body()
+
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                response = await self._client.post(url, json=body)
+            except httpx.HTTPError as exc:
+                if attempt == self._max_attempts:
+                    logger.warning(
+                        "forecast post for %s failed after retries: %s", trail_id, exc
+                    )
+                    return ForecastOutcome.FAILED
+                await self._backoff(attempt)
+                continue
+
+            outcome = self._classify_forecast(trail_id, response)
+            if outcome is not None:
+                return outcome
+
+            if attempt == self._max_attempts:
+                logger.warning(
+                    "forecast post for %s still failing with %s after %d attempts",
+                    trail_id,
+                    response.status_code,
+                    attempt,
+                )
+                return ForecastOutcome.FAILED
+            await self._backoff(attempt)
+
+        return ForecastOutcome.FAILED
+
+    @classmethod
+    def _classify_forecast(
+        cls, trail_id: str, response: httpx.Response
+    ) -> ForecastOutcome | None:
+        """Map a forecast response to an outcome, or None if it should be retried."""
+        code = response.status_code
+
+        if code == 201:
+            return ForecastOutcome.REPLACED
+        if code == 200:
+            # Not newer than the forecast held, or a repeat of it. Expected
+            # whenever a retry succeeds after a response we never saw.
+            return ForecastOutcome.NOT_NEWER
+        if code == 404:
+            if cls._is_unknown_trail(response):
+                logger.info("trail %s is unknown to the API; skipping it", trail_id)
+                return ForecastOutcome.UNKNOWN_TRAIL
+            logger.error(
+                "POST .../trails/%s/forecast returned 404 with detail %r -- this is "
+                "the router, not the contract's 'unknown trail'. The forecast "
+                "endpoint is not deployed.",
+                trail_id,
+                cls._detail(response),
+            )
+            return ForecastOutcome.NO_SUCH_ENDPOINT
+        if code == 422:
+            # Every 422 here is a (w4) violation: the worker built a body the
+            # contract forbids. Loud, because the API should never have to be
+            # the thing that catches it.
+            logger.error(
+                "the API rejected the forecast for %s as malformed -- this is a "
+                "worker bug under (w4), not a server problem: %s",
+                trail_id,
+                response.text[:500],
+            )
+            return ForecastOutcome.REJECTED
+        if 500 <= code < 600:
+            return None  # retry
+        logger.warning(
+            "unexpected %s from the forecast endpoint for %s", code, trail_id
+        )
+        return None  # retry
 
     async def _backoff(self, attempt: int) -> None:
         await self._sleep(self._backoff_base * (2 ** (attempt - 1)))

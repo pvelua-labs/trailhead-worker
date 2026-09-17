@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from trailhead_worker.api_client import PostOutcome, TrailheadClient
+from trailhead_worker.api_client import ForecastOutcome, PostOutcome, TrailheadClient
 from trailhead_worker.models import MissingCoordinates, Observation, Trail
 from trailhead_worker.providers.base import ProviderError, WeatherProvider
 
@@ -47,6 +47,9 @@ class CycleReport:
     provider_failures: int = 0
     missing_coordinates: int = 0
     malformed_trails: int = 0
+    forecasts_replaced: int = 0
+    forecasts_not_newer: int = 0
+    forecast_failures: int = 0
     buffered: int = 0
     superseded: int = 0
     trails_seen: int = 0
@@ -165,6 +168,12 @@ class PollingCycle:
             report.failures.append(str(exc))
             return
 
+        await self._poll_observation(trail, latitude, longitude, report)
+        await self._poll_forecast(trail, latitude, longitude, report)
+
+    async def _poll_observation(
+        self, trail: Trail, latitude: float, longitude: float, report: CycleReport
+    ) -> None:
         try:
             reading = await self._provider.fetch(latitude, longitude)
         except ProviderError as exc:
@@ -176,6 +185,36 @@ class PollingCycle:
             return
 
         await self._deliver(trail.id, Observation.from_reading(reading), report)
+
+    async def _poll_forecast(
+        self, trail: Trail, latitude: float, longitude: float, report: CycleReport
+    ) -> None:
+        """Send this trail's forecast. Contract section 9.2.
+
+        Guarantee (w3), contract section 10: a forecast is NEVER buffered. If
+        the post fails, the body is dropped here and the next cycle sends a
+        freshly fetched one. A forecast is a whole-body replacement ordered by
+        `retrieved_at`, so replaying an old body a cycle later could only move a
+        trail's forecast backwards -- the failure section 4.1 settled for
+        observations, which the buffer exists to prevent on that surface and
+        which no buffer can prevent on this one.
+        """
+        try:
+            forecast = await self._provider.fetch_forecast(latitude, longitude)
+        except ProviderError as exc:
+            logger.warning("forecast lookup failed for %s: %s", trail.id, exc)
+            report.forecast_failures += 1
+            report.failures.append(f"{trail.id} forecast: {exc}")
+            return
+
+        outcome = await self._client.post_forecast(trail.id, forecast)
+        if outcome is ForecastOutcome.REPLACED:
+            report.forecasts_replaced += 1
+        elif outcome is ForecastOutcome.NOT_NEWER:
+            report.forecasts_not_newer += 1
+        else:
+            report.forecast_failures += 1
+            report.failures.append(f"{trail.id} forecast: {outcome.value}")
 
     def _is_superseded(self, trail_id: str, observation: Observation) -> bool:
         """True if a newer reading for this trail has already landed.

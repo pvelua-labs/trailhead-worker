@@ -8,11 +8,16 @@ this module knows the provider's name or its field spellings.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 
 import httpx
 
-from trailhead_worker.models import WeatherReading
+from trailhead_worker.models import (
+    MAX_FORECAST_DAYS,
+    Forecast,
+    ForecastDay,
+    WeatherReading,
+)
 from trailhead_worker.providers.base import ProviderError
 
 ENDPOINT = "https://api.open-meteo.com/v1/forecast"
@@ -20,6 +25,17 @@ ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 # 72 h of history, plus the current hour. Open-Meteo counts `past_days` in whole
 # days, so 4 covers a 72 h window regardless of what time of day we ask.
 PAST_DAYS = 4
+
+# The daily variables that map onto contract section 9.2's day, and nothing else.
+FORECAST_DAILY = (
+    "precipitation_sum,precipitation_probability_max,"
+    "temperature_2m_max,temperature_2m_min,snowfall_sum"
+)
+
+# Ask for the provider's maximum and keep what survives the section 9.2 rules.
+# Measured 2026-09-17: 16 rows come back starting with today, the last is
+# entirely null, and today is excluded -- so 14 days is the usual yield, not 15.
+FORECAST_DAYS_REQUESTED = 16
 
 
 def _utc_now() -> datetime:
@@ -105,6 +121,92 @@ class OpenMeteoProvider:
             raise ProviderError(f"open-meteo returned invalid JSON: {exc}") from exc
 
         return self._to_reading(payload, self._clock())
+
+    async def fetch_forecast(self, latitude: float, longitude: float) -> Forecast:
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "daily": FORECAST_DAILY,
+            "forecast_days": FORECAST_DAYS_REQUESTED,
+            "past_days": 0,
+            "timezone": "UTC",
+        }
+        try:
+            response = await self._client.get(self._endpoint, params=params)
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"open-meteo forecast request failed: {exc}") from exc
+        except ValueError as exc:
+            raise ProviderError(
+                f"open-meteo returned invalid JSON for the forecast: {exc}"
+            ) from exc
+
+        return self._to_forecast(payload, self._clock())
+
+    @staticmethod
+    def _to_forecast(payload: dict, now: datetime) -> Forecast:
+        """Build a forecast the API will accept, or raise.
+
+        Guarantee (w4), contract section 10: the worker sends only complete
+        days, at most MAX_FORECAST_DAYS, with unique UTC dates, none of them
+        today or earlier. Every rule is applied here, at the point the data
+        enters the worker, so a body the API would answer 422 is never built.
+        The all-null last row is the reason the completeness check exists.
+        """
+        try:
+            daily = payload["daily"]
+            series = (
+                daily["time"],
+                daily["precipitation_sum"],
+                daily["precipitation_probability_max"],
+                daily["temperature_2m_min"],
+                daily["temperature_2m_max"],
+                daily["snowfall_sum"],
+            )
+        except (KeyError, TypeError) as exc:
+            raise ProviderError(
+                f"open-meteo forecast response missing fields: {exc}"
+            ) from exc
+
+        stamps = series[0]
+        if not stamps:
+            raise ProviderError("open-meteo returned an empty daily series")
+        if any(len(s) != len(stamps) for s in series):
+            raise ProviderError("open-meteo daily series have mismatched lengths")
+
+        today = now.astimezone(timezone.utc).date()
+        days: list[ForecastDay] = []
+        seen: set[date_type] = set()
+        for index, stamp in enumerate(stamps):
+            values = [s[index] for s in series[1:]]
+            if any(value is None for value in values):
+                continue
+            try:
+                day = date_type.fromisoformat(stamp)
+            except (TypeError, ValueError) as exc:
+                raise ProviderError(f"open-meteo daily date {stamp!r}: {exc}") from exc
+            if day <= today or day in seen:
+                continue
+            seen.add(day)
+            precipitation, probability, minimum, maximum, snowfall = values
+            days.append(
+                ForecastDay(
+                    date=day,
+                    precipitation_mm=float(precipitation),
+                    precipitation_probability_max_pct=int(probability),
+                    temperature_min_c=float(minimum),
+                    temperature_max_c=float(maximum),
+                    snowfall_cm=float(snowfall),
+                )
+            )
+
+        if not days:
+            raise ProviderError(
+                "open-meteo returned no complete forecast day after "
+                f"{today.isoformat()}"
+            )
+        return Forecast(retrieved_at=now, days=tuple(days[:MAX_FORECAST_DAYS]))
 
     @staticmethod
     def _to_reading(payload: dict, now: datetime) -> WeatherReading:

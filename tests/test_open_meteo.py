@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -175,3 +175,122 @@ def test_accumulate_window_is_exclusive_at_the_start_inclusive_at_the_end():
     precipitation = [7.0] + [0.0] * 23 + [3.0]
 
     assert accumulate(times, precipitation, 24, end) == 3.0
+
+
+# -- contract section 9.2 / guarantee (w4): what the worker may send -----------
+
+TODAY = BASE.date()  # the clock's day, 2026-08-10
+
+
+def daily_payload(
+    *,
+    start: date = TODAY,
+    days: int = 16,
+    dates: list[str] | None = None,
+    precipitation=None,
+    probability=None,
+    tmin=None,
+    tmax=None,
+    snowfall=None,
+) -> dict:
+    """An Open-Meteo daily block, defaulting to complete rows from `start`."""
+    times = dates or [(start + timedelta(days=i)).isoformat() for i in range(days)]
+    count = len(times)
+    return {
+        "daily": {
+            "time": times,
+            "precipitation_sum": (
+                precipitation if precipitation is not None else [1.5] * count
+            ),
+            "precipitation_probability_max": (
+                probability if probability is not None else [80] * count
+            ),
+            "temperature_2m_min": tmin if tmin is not None else [9.0] * count,
+            "temperature_2m_max": tmax if tmax is not None else [16.0] * count,
+            "snowfall_sum": snowfall if snowfall is not None else [0.0] * count,
+        }
+    }
+
+
+async def test_the_forecast_starts_tomorrow_and_never_includes_today():
+    """Contract 9.2: a date of today or earlier is 422, so it is never built."""
+    payload = daily_payload(start=TODAY - timedelta(days=2), days=5)
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert [d.date for d in forecast.days] == [
+        TODAY + timedelta(days=1),
+        TODAY + timedelta(days=2),
+    ]
+
+
+async def test_an_incomplete_day_is_dropped_rather_than_sent():
+    """The 16th row Open-Meteo returns is entirely null; a null day is unsendable."""
+    days = 16
+    snowfall = [0.0] * (days - 1) + [None]
+    payload = daily_payload(days=days, snowfall=snowfall)
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    # 16 rows, minus today, minus the all-null last row: 14 days, not 15.
+    assert len(forecast.days) == 14
+    assert forecast.days[-1].date == TODAY + timedelta(days=14)
+
+
+async def test_no_more_than_the_contract_maximum_is_sent():
+    payload = daily_payload(days=25)
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert len(forecast.days) == 15, "contract 9.2 caps a forecast at 15 days"
+    assert forecast.days[0].date == TODAY + timedelta(days=1)
+
+
+async def test_a_duplicate_date_is_sent_only_once():
+    tomorrow = (TODAY + timedelta(days=1)).isoformat()
+    payload = daily_payload(dates=[tomorrow, tomorrow])
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    assert [d.date.isoformat() for d in forecast.days] == [tomorrow]
+
+
+async def test_a_forecast_with_no_complete_future_day_is_a_provider_error():
+    payload = daily_payload(start=TODAY - timedelta(days=3), days=4)
+    with pytest.raises(ProviderError):
+        await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+
+async def test_retrieved_at_is_the_clock_not_a_provider_field():
+    """Open-Meteo publishes no issue time, so the fetch instant is the ordering key."""
+    now = BASE + timedelta(minutes=37)
+    payload = daily_payload()
+    forecast = await provider_returning(payload, now=now).fetch_forecast(51.5, -1.2)
+
+    assert forecast.retrieved_at == now
+
+
+async def test_each_day_carries_the_providers_values_in_the_contracts_fields():
+    payload = daily_payload(
+        days=2, precipitation=[99.0, 10.8], probability=[10, 100],
+        tmin=[1.0, 11.0], tmax=[2.0, 13.4], snowfall=[0.0, 4.5],
+    )
+    forecast = await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+    day = forecast.days[0]
+    assert day.date == TODAY + timedelta(days=1)
+    assert day.precipitation_mm == 10.8
+    assert day.precipitation_probability_max_pct == 100
+    assert day.temperature_min_c == 11.0
+    assert day.temperature_max_c == 13.4
+    assert day.snowfall_cm == 4.5
+
+
+async def test_mismatched_daily_series_are_a_provider_error():
+    payload = daily_payload(days=3)
+    payload["daily"]["snowfall_sum"] = [0.0]
+    with pytest.raises(ProviderError):
+        await provider_returning(payload).fetch_forecast(51.5, -1.2)
+
+
+async def test_a_forecast_response_missing_daily_fields_is_a_provider_error():
+    with pytest.raises(ProviderError):
+        await provider_returning({"daily": {"time": ["2026-08-11"]}}).fetch_forecast(
+            51.5, -1.2
+        )
