@@ -1,0 +1,29 @@
+# .github/workflows/test.yml for pvelua/trailhead-worker (UC4, decision U1: tests run in CI).
+# A lead's setup commit, made before T0. The crew's tokens have no Workflows permission, so they cannot change it.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      # Not --locked: a builder cannot run `uv lock` (no toolchain in its container), so a PR that changes a
+      # dependency would fail here for a reason it cannot fix. The skill parks dependency changes instead.
+      - run: uv sync --extra dev
+      - run: uv run pytest -q
