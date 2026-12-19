@@ -47,4 +47,5 @@ or a `TURN COMPLETE` from the peer in Buzz `#trailhead-night-shift`; questions a
 `#night-escalations`. The substance goes in ENGRAM, and the Buzz message carries its id.
 
 Changes go through a branch and a pull request, never to `main` (a ruleset refuses it). Tests run in CI on the pull
-request, and a unit is done only when its check is green and read. Merging is the lead's.
+request, and a unit is done only when its check is green and read. Merging is the lead's: on GitHub the lead is
+`pvelua`, so a pull request merged by `pvelua` is the plan, and one merged by anyone else is a `BLOCKED`.
