@@ -356,3 +356,67 @@ async def test_the_posted_forecast_body_matches_the_contract():
             }
         ],
     }
+
+
+# -- N1 (Contract §10): the service credential on post_observation ------------
+
+
+async def test_post_observation_sends_the_bearer_token_when_configured():
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(201, json={})
+
+    client = client_for(handler, service_token="test-token-not-a-secret")
+    await client.post_observation("t_a", observation())
+    assert seen["auth"] == "Bearer test-token-not-a-secret"
+
+
+async def test_post_observation_sends_no_auth_header_when_no_token_configured():
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(201, json={})
+
+    client = client_for(handler)  # no service_token passed
+    await client.post_observation("t_a", observation())
+    assert seen["auth"] is None
+
+
+async def test_401_is_unauthorized_and_is_never_retried():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(401, json={"detail": "missing or invalid credential"})
+
+    client = client_for(handler, service_token="wrong-token")
+    assert (
+        await client.post_observation("t_a", observation())
+        is PostOutcome.UNAUTHORIZED
+    )
+    assert len(attempts) == 1, "retrying the same bad credential cannot help"
+
+
+async def test_401_with_no_token_configured_is_also_unauthorized():
+    client = client_for(
+        lambda r: httpx.Response(401, json={"detail": "missing or invalid credential"})
+    )
+    assert (
+        await client.post_observation("t_a", observation())
+        is PostOutcome.UNAUTHORIZED
+    )
+
+
+async def test_list_trails_sends_no_auth_header_reads_stay_open():
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"trails": []})
+
+    client = client_for(handler, service_token="test-token-not-a-secret")
+    await client.list_trails()
+    assert seen["auth"] is None, "N1 scopes only the two write routes; reads stay open"
