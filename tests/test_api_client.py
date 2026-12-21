@@ -420,3 +420,32 @@ async def test_list_trails_sends_no_auth_header_reads_stay_open():
     client = client_for(handler, service_token="test-token-not-a-secret")
     await client.list_trails()
     assert seen["auth"] is None, "N1 scopes only the two write routes; reads stay open"
+
+
+# -- N4 (Contract §10, 2026-12-21): a 409 means the trail is archived ---------
+
+
+async def test_409_is_archived_and_is_never_retried():
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        return httpx.Response(409, json={"detail": "trail is archived"})
+
+    client = client_for(handler)
+    assert (
+        await client.post_observation("t_a", observation()) is PostOutcome.ARCHIVED
+    )
+    assert len(attempts) == 1, "retrying cannot un-archive a trail"
+
+
+async def test_409_is_archived_even_with_a_credential_configured():
+    """Archival is independent of N1's auth check -- a correctly-authenticated
+    request to an archived trail still gets 409, not 201."""
+    client = client_for(
+        lambda r: httpx.Response(409, json={"detail": "trail is archived"}),
+        service_token="test-token-not-a-secret",
+    )
+    assert (
+        await client.post_observation("t_a", observation()) is PostOutcome.ARCHIVED
+    )
