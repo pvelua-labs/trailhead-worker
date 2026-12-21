@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 # and the two are indistinguishable by status code alone.
 UNKNOWN_TRAIL_DETAIL = "unknown trail"
 
+# N4 (Contract §10, 2026-12-21): the API's 409 body for an observation posted
+# to an archived trail.
+ARCHIVED_TRAIL_DETAIL = "trail is archived"
+
 
 class PostOutcome(Enum):
     CREATED = "created"            # 201
@@ -31,6 +35,7 @@ class PostOutcome(Enum):
     UNKNOWN_TRAIL = "unknown"      # 404 with the contract's body
     REJECTED = "rejected"          # 422, malformed -- retrying cannot help
     UNAUTHORIZED = "unauthorized"  # 401, missing or wrong credential (N1) -- retrying cannot help
+    ARCHIVED = "archived"          # 409, trail archived mid-cycle (N4) -- retrying cannot help
     NO_SUCH_ENDPOINT = "no_route"  # 404 from the router: ingest is not deployed
     FAILED = "failed"              # 5xx or transport, after retries
 
@@ -89,6 +94,11 @@ class TrailheadClient:
         raises: that is not one bad trail, it is no catalogue at all.
 
         N1: this is a read. It stays open and sends no credential.
+
+        N4: sends no `include_archived` param, so the API's default (archived
+        trails excluded) is what the worker sees. This is the whole mechanism
+        by which an archived trail stops being polled -- no separate worker-side
+        logic reacts to archival directly.
         """
         response = await self._client.get(f"{self._base_url}/api/v1/trails")
         response.raise_for_status()
@@ -118,6 +128,13 @@ class TrailheadClient:
         and the failure is loud (ERROR) rather than a silently-dropped
         reading, because an expired credential otherwise looks exactly like a
         healthy all-skipped cycle.
+
+        N4 (Contract §10): a 409 means the trail was archived, possibly after
+        this cycle's listing already fetched weather for it. Also never
+        retried -- the trail's state is what refuses the write, not anything
+        about the request -- but logged at INFO rather than ERROR: once
+        archived, this is the expected steady state for any observation still
+        in flight, not a fault needing attention.
         """
         url = f"{self._base_url}/api/v1/trails/{trail_id}/observations"
         body = observation.to_body()
@@ -169,6 +186,14 @@ class TrailheadClient:
                 response.text[:500],
             )
             return PostOutcome.UNAUTHORIZED
+        if code == 409:
+            logger.info(
+                "trail %s was archived; dropping this observation (it will stop "
+                "being listed next cycle): %s",
+                trail_id,
+                response.text[:500],
+            )
+            return PostOutcome.ARCHIVED
         if code == 404:
             return self._classify_404(trail_id, response)
         if code == 422:
@@ -233,7 +258,8 @@ class TrailheadClient:
 
         N1 (Contract §10) does not cover this route: the forecast surface is
         unauthenticated in this revision, by agreement with the API builder.
-        No credential is sent here.
+        No credential is sent here. N4 likewise does not cover this route --
+        archival checks are not applied to forecast ingest in this revision.
         """
         url = f"{self._base_url}/api/v1/trails/{trail_id}/forecast"
         body = forecast.to_body()
