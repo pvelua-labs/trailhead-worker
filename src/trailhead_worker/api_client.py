@@ -30,6 +30,7 @@ class PostOutcome(Enum):
     ALREADY_RECORDED = "already"   # 200, idempotent re-post
     UNKNOWN_TRAIL = "unknown"      # 404 with the contract's body
     REJECTED = "rejected"          # 422, malformed -- retrying cannot help
+    UNAUTHORIZED = "unauthorized"  # 401, missing or wrong credential (N1) -- retrying cannot help
     NO_SUCH_ENDPOINT = "no_route"  # 404 from the router: ingest is not deployed
     FAILED = "failed"              # 5xx or transport, after retries
 
@@ -61,13 +62,22 @@ class TrailheadClient:
         *,
         max_attempts: int = 4,
         backoff_base_seconds: float = 1.0,
+        service_token: str | None = None,
         sleep=asyncio.sleep,
     ) -> None:
         self._client = client
         self._base_url = base_url.rstrip("/")
         self._max_attempts = max_attempts
         self._backoff_base = backoff_base_seconds
+        # N1 (Contract §10): the credential for the authenticated write
+        # routes only. Reads (list_trails) stay open and never send this.
+        self._service_token = service_token
         self._sleep = sleep
+
+    def _auth_headers(self) -> dict[str, str]:
+        if not self._service_token:
+            return {}
+        return {"Authorization": f"Bearer {self._service_token}"}
 
     async def list_trails(self) -> Catalogue:
         """Fetch the catalogue. The API owns it; the worker never caches it to disk.
@@ -77,6 +87,8 @@ class TrailheadClient:
         Discovery of new trails rides on this call, so a single bad element
         must not hide every other trail. A response with no `trails` list still
         raises: that is not one bad trail, it is no catalogue at all.
+
+        N1: this is a read. It stays open and sends no credential.
         """
         response = await self._client.get(f"{self._base_url}/api/v1/trails")
         response.raise_for_status()
@@ -98,13 +110,22 @@ class TrailheadClient:
     async def post_observation(
         self, trail_id: str, observation: Observation
     ) -> PostOutcome:
-        """Post one reading, retrying 5xx and transport errors with backoff."""
+        """Post one reading, retrying 5xx and transport errors with backoff.
+
+        N1 (Contract §10): sends the service credential as a bearer token.
+        A 401 (missing or wrong credential) is never retried -- the same
+        reasoning as 422: retrying cannot change what credential was sent,
+        and the failure is loud (ERROR) rather than a silently-dropped
+        reading, because an expired credential otherwise looks exactly like a
+        healthy all-skipped cycle.
+        """
         url = f"{self._base_url}/api/v1/trails/{trail_id}/observations"
         body = observation.to_body()
+        headers = self._auth_headers()
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = await self._client.post(url, json=body)
+                response = await self._client.post(url, json=body, headers=headers)
             except httpx.HTTPError as exc:
                 if attempt == self._max_attempts:
                     logger.warning("post to %s failed after retries: %s", trail_id, exc)
@@ -139,6 +160,15 @@ class TrailheadClient:
             # (trail_id, observed_at) already recorded. Expected whenever a
             # retry succeeds after a response we never saw.
             return PostOutcome.ALREADY_RECORDED
+        if code == 401:
+            logger.error(
+                "API rejected the credential posting %s -- missing or wrong "
+                "service token. Not retrying; this reading is dropped until "
+                "the credential is fixed: %s",
+                trail_id,
+                response.text[:500],
+            )
+            return PostOutcome.UNAUTHORIZED
         if code == 404:
             return self._classify_404(trail_id, response)
         if code == 422:
@@ -200,6 +230,10 @@ class TrailheadClient:
         The caller must NOT buffer a failure for a later cycle -- see (w3) in
         section 10. Retrying *this* body within the call is fine; replaying it a
         cycle later is not, because by then a newer forecast may have landed.
+
+        N1 (Contract §10) does not cover this route: the forecast surface is
+        unauthenticated in this revision, by agreement with the API builder.
+        No credential is sent here.
         """
         url = f"{self._base_url}/api/v1/trails/{trail_id}/forecast"
         body = forecast.to_body()

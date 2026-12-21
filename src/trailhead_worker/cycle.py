@@ -31,6 +31,7 @@ _OUTCOME_DESCRIPTIONS = {
     PostOutcome.ALREADY_RECORDED: "observation already recorded (200)",
     PostOutcome.UNKNOWN_TRAIL: "the API answered unknown trail (404)",
     PostOutcome.REJECTED: "observation rejected as malformed (422)",
+    PostOutcome.UNAUTHORIZED: "observation rejected: missing or wrong credential (401)",
     PostOutcome.NO_SUCH_ENDPOINT: "ingest endpoint missing; observation buffered",
     PostOutcome.FAILED: "the API refused the write; observation buffered",
 }
@@ -44,6 +45,7 @@ class CycleReport:
     already_recorded: int = 0
     unknown_trails: int = 0
     rejected: int = 0
+    unauthorized: int = 0
     provider_failures: int = 0
     missing_coordinates: int = 0
     malformed_trails: int = 0
@@ -263,6 +265,11 @@ class PollingCycle:
             report.unknown_trails += 1
         elif outcome is PostOutcome.REJECTED:
             report.rejected += 1
+        elif outcome is PostOutcome.UNAUTHORIZED:
+            # N1: retrying with the same bad credential cannot help -- same
+            # reasoning as REJECTED. Never buffered: a buffered-forever 401
+            # would spin silently instead of being visible in the report.
+            report.unauthorized += 1
         elif outcome is PostOutcome.NO_SUCH_ENDPOINT:
             report.endpoint_missing = True
             self._buffer.add(trail_id, observation)
@@ -292,6 +299,12 @@ class PollingCycle:
                 "coordinates, so no weather could be fetched.",
                 report.missing_coordinates,
                 report.trails_seen,
+            )
+        elif report.unauthorized:
+            logger.error(
+                "cycle wrote nothing: %d observations rejected for missing or "
+                "wrong credential. Check the worker's TRAILHEAD_SERVICE_TOKEN.",
+                report.unauthorized,
             )
         else:
             logger.error(

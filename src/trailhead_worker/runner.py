@@ -22,6 +22,7 @@ def build_cycle(client: httpx.AsyncClient, settings: Settings) -> PollingCycle:
             settings.api_base_url,
             max_attempts=settings.max_attempts,
             backoff_base_seconds=settings.backoff_base_seconds,
+            service_token=settings.service_token,
         ),
         provider=OpenMeteoProvider(
             client,
@@ -33,6 +34,11 @@ def build_cycle(client: httpx.AsyncClient, settings: Settings) -> PollingCycle:
 
 async def run_forever(settings: Settings | None = None) -> None:
     settings = settings or Settings.from_env()
+    if not settings.service_token:
+        logger.warning(
+            "TRAILHEAD_SERVICE_TOKEN is not set; writes to the API will be "
+            "rejected with 401 once N1 is enforced"
+        )
     timeout = httpx.Timeout(settings.request_timeout_seconds)
 
     async with httpx.AsyncClient(timeout=timeout) as client:

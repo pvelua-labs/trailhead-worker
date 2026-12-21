@@ -489,3 +489,36 @@ async def test_a_trail_without_coordinates_gets_no_forecast_call_either():
 
     assert provider.forecast_calls == []
     assert client.forecasts == []
+
+
+# -- N1 (Contract §10): 401 is reported, never buffered -----------------------
+
+
+async def test_an_unauthorized_post_is_counted_and_never_buffered():
+    client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.UNAUTHORIZED})
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.unauthorized == 1
+    assert report.posted == 0
+    assert report.buffered == 0, "retrying the same bad credential cannot help"
+
+
+async def test_an_unauthorized_post_does_not_stop_other_trails():
+    client = FakeClient(
+        [trail("t_a"), trail("t_b")],
+        outcomes={"t_a": PostOutcome.UNAUTHORIZED},
+    )
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.unauthorized == 1
+    assert report.posted == 1
+    assert [tid for tid, _ in client.posts] == ["t_a", "t_b"]
+
+
+async def test_a_cycle_that_wrote_nothing_due_to_bad_credential_names_it(caplog):
+    client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.UNAUTHORIZED})
+    with caplog.at_level(logging.ERROR):
+        report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.wrote_nothing is True
+    assert any("TRAILHEAD_SERVICE_TOKEN" in r.message for r in caplog.records)
