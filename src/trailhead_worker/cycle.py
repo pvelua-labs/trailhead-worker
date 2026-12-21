@@ -32,6 +32,7 @@ _OUTCOME_DESCRIPTIONS = {
     PostOutcome.UNKNOWN_TRAIL: "the API answered unknown trail (404)",
     PostOutcome.REJECTED: "observation rejected as malformed (422)",
     PostOutcome.UNAUTHORIZED: "observation rejected: missing or wrong credential (401)",
+    PostOutcome.ARCHIVED: "observation rejected: trail is archived (409)",
     PostOutcome.NO_SUCH_ENDPOINT: "ingest endpoint missing; observation buffered",
     PostOutcome.FAILED: "the API refused the write; observation buffered",
 }
@@ -46,6 +47,7 @@ class CycleReport:
     unknown_trails: int = 0
     rejected: int = 0
     unauthorized: int = 0
+    archived: int = 0
     provider_failures: int = 0
     missing_coordinates: int = 0
     malformed_trails: int = 0
@@ -149,6 +151,11 @@ class PollingCycle:
 
         First sight is held in memory only. A restart treats every trail as new,
         which delays the alarm by one cycle and can never raise a false one.
+
+        N4: an archived trail is excluded from the default listing the API
+        serves (Contract §10, 2026-12-21), so once archived it is never listed
+        here again -- this alarm cannot fire for it. There is no special case
+        in this method; the trail simply stops arriving as an argument.
         """
         first_seen = self._first_seen.setdefault(trail.id, self._listings)
         if trail.condition.derived_at is not None or first_seen == self._listings:
@@ -270,6 +277,13 @@ class PollingCycle:
             # reasoning as REJECTED. Never buffered: a buffered-forever 401
             # would spin silently instead of being visible in the report.
             report.unauthorized += 1
+        elif outcome is PostOutcome.ARCHIVED:
+            # N4: retrying cannot un-archive a trail. Never buffered, same
+            # reasoning as UNAUTHORIZED/REJECTED -- but this is steady-state,
+            # expected behaviour once a trail is archived, not a fault, so it
+            # gets its own counter rather than being folded into `rejected` or
+            # treated as a cause of the silent-idle alarm.
+            report.archived += 1
         elif outcome is PostOutcome.NO_SUCH_ENDPOINT:
             report.endpoint_missing = True
             self._buffer.add(trail_id, observation)
@@ -284,6 +298,13 @@ class PollingCycle:
         coordinates produces a worker that polls on schedule, logs at info, and
         never writes an observation -- indistinguishable from healthy operation
         unless somebody reads the API's data.
+
+        N4: an all-archived cycle is deliberately not named here. Once the API
+        stops listing an archived trail (next cycle), `trails_seen` reflects
+        that and this situation cannot recur for it -- there is no persistent
+        "stuck" state to name as there is for a bad credential or a missing
+        endpoint, both of which stay wrong until someone intervenes outside the
+        worker.
         """
         if not report.wrote_nothing:
             return
