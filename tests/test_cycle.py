@@ -567,8 +567,13 @@ async def test_a_trail_the_api_stops_listing_is_simply_never_polled_again():
     archived trail from the default `GET /api/v1/trails`, the worker needs no
     special-case code to stop polling it -- it just never arrives as an
     argument to `_poll_trail` again, and the never-derived alarm (w2) cannot
-    fire for a trail it is never shown."""
-    client = FakeClient([trail("t_a"), trail("t_b")])
+    fire for a trail it is never shown.
+
+    t_b is given `derived_at` on every listing so it never raises its own
+    (entirely legitimate, unrelated) w2 alarm -- this test is isolated to
+    proving one thing: that t_a, once archived and dropped from the list,
+    never appears in `unobserved` at all."""
+    client = FakeClient([trail("t_a"), trail("t_b", derived_at=DERIVED_AT)])
     cycle = PollingCycle(client, FakeProvider())
 
     first = await cycle.run_once()
@@ -580,7 +585,7 @@ async def test_a_trail_the_api_stops_listing_is_simply_never_polled_again():
     # filter. No PostOutcome.ARCHIVED needs to appear here at all for the
     # polling side of N4 to hold -- that outcome only matters for a reading
     # already in flight when the archival happened (the other two tests above).
-    client._trails = [trail("t_b")]
+    client._trails = [trail("t_b", derived_at=DERIVED_AT)]
     client.posts.clear()
     second = await cycle.run_once()
 
