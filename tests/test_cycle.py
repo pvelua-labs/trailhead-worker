@@ -105,7 +105,7 @@ class FakeClient:
         return outcome(len(self.forecasts)) if callable(outcome) else outcome
 
 
-def trail(trail_id="t_a", *, lat=51.5, lon=-1.2, derived_at=None):
+def trail(trail_id="t_a", *, lat=51.5, lon=-1.2, derived_at=None, archived=False):
     return Trail(
         id=trail_id, name="A", surface="dirt", elevation_m=10,
         latitude=lat, longitude=lon,
@@ -113,6 +113,7 @@ def trail(trail_id="t_a", *, lat=51.5, lon=-1.2, derived_at=None):
             status="unknown" if derived_at is None else "good",
             derived_at=derived_at,
         ),
+        archived=archived,
     )
 
 
@@ -524,10 +525,13 @@ async def test_a_cycle_that_wrote_nothing_due_to_bad_credential_names_it(caplog)
     assert any("TRAILHEAD_SERVICE_TOKEN" in r.message for r in caplog.records)
 
 
-# -- N4 (Contract §10, 2026-12-21): archival ----------------------------------
+# -- N4 (Contract §10, 2026-12-21): archival, in-flight at archival time ------
 
 
 async def test_an_archived_post_is_counted_and_never_buffered():
+    """A trail archived between this cycle's listing and this post: it was
+    not yet flagged `archived: true` when `list_trails` returned it, so the
+    worker still attempted the write, and the API answered 409."""
     client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.ARCHIVED})
     report = await PollingCycle(client, FakeProvider()).run_once()
 
@@ -548,10 +552,10 @@ async def test_an_archived_post_does_not_stop_other_trails():
     assert [tid for tid, _ in client.posts] == ["t_a", "t_b"]
 
 
-async def test_an_all_archived_cycle_is_not_reported_as_silently_idle():
-    """Unlike a bad credential or a missing endpoint, archival is expected to
-    clear itself: the API stops listing the trail on the very next cycle, so
-    this is not named among the silent-idle alarm's causes."""
+async def test_an_all_archived_mid_flight_cycle_is_not_reported_as_silently_idle():
+    """Unlike a bad credential or a missing endpoint, archival discovered via a
+    409 is expected steady-state and is not named among the silent-idle
+    alarm's causes."""
     client = FakeClient([trail("t_a")], outcomes={"t_a": PostOutcome.ARCHIVED})
     report = await PollingCycle(client, FakeProvider()).run_once()
 
@@ -562,39 +566,80 @@ async def test_an_all_archived_cycle_is_not_reported_as_silently_idle():
     # isn't what happened here.
 
 
-async def test_a_trail_the_api_stops_listing_is_simply_never_polled_again():
-    """The whole worker-side mechanism N4 relies on: once the API excludes an
-    archived trail from the default `GET /api/v1/trails`, the worker needs no
-    special-case code to stop polling it -- it just never arrives as an
-    argument to `_poll_trail` again, and the never-derived alarm (w2) cannot
-    fire for a trail it is never shown.
+# -- N4 reworked 2026-12-23 (Brief §3/N4; Contract §13 corrected): archived --
+# -- trails now STAY listed, flagged `archived: true`, instead of dropping --
+# -- out of the default read. Discovery alone no longer stops polling; the --
+# -- worker must read the flag on each row and skip explicitly. -------------
 
-    t_b is given `derived_at` on every listing so it never raises its own
-    (entirely legitimate, unrelated) w2 alarm -- this test is isolated to
-    proving one thing: that t_a, once archived and dropped from the list,
-    never appears in `unobserved` at all."""
-    client = FakeClient([trail("t_a"), trail("t_b", derived_at=DERIVED_AT)])
+
+async def test_a_trail_flagged_archived_is_skipped_not_polled():
+    client = FakeClient([trail("t_a", archived=True)])
+    provider = FakeProvider()
+    report = await PollingCycle(client, provider).run_once()
+
+    assert client.posts == [], "an archived trail is never polled for an observation"
+    assert client.forecasts == [], "nor for a forecast"
+    assert provider.calls == [], "no weather call is made for it at all"
+    assert report.skipped_archived == 1
+    assert report.trails_seen == 1, "it is still listed, just not acted on"
+
+
+async def test_an_archived_trail_does_not_stop_the_others_being_polled():
+    client = FakeClient([trail("t_a", archived=True), trail("t_b")])
+    report = await PollingCycle(client, FakeProvider()).run_once()
+
+    assert report.skipped_archived == 1
+    assert report.posted == 1
+    assert [tid for tid, _ in client.posts] == ["t_b"]
+
+
+async def test_an_archived_trail_stays_listed_and_is_skipped_every_cycle():
+    """The replacement for the old (now-reversed) 'it drops out of the list
+    and is simply never polled again' mechanism: the trail keeps arriving,
+    flagged, and the worker keeps explicitly skipping it -- forever, not once."""
+    client = FakeClient([trail("t_a", archived=True), trail("t_b", derived_at=DERIVED_AT)])
     cycle = PollingCycle(client, FakeProvider())
 
     first = await cycle.run_once()
-    assert first.posted == 2
-    assert first.unobserved == []
+    assert first.trails_seen == 2
+    assert first.skipped_archived == 1
+    assert [tid for tid, _ in client.posts] == ["t_b"]
 
-    # t_a is archived; the API's next listing simply omits it, exactly as it
-    # would omit any trail excluded by the default (non-`include_archived`)
-    # filter. No PostOutcome.ARCHIVED needs to appear here at all for the
-    # polling side of N4 to hold -- that outcome only matters for a reading
-    # already in flight when the archival happened (the other two tests above).
-    client._trails = [trail("t_b", derived_at=DERIVED_AT)]
     client.posts.clear()
     second = await cycle.run_once()
+    assert second.trails_seen == 2, "the archived trail is still listed, not dropped"
+    assert second.skipped_archived == 1
+    assert [tid for tid, _ in client.posts] == ["t_b"], "t_a is still not polled"
 
-    assert second.trails_seen == 1
-    assert [tid for tid, _ in client.posts] == ["t_b"], "t_a is not polled"
-    assert second.unobserved == [], "t_a cannot be flagged unobserved: it is not listed"
 
-    # And it stays that way on every subsequent cycle -- not merely absent once.
+async def test_an_archived_trail_never_raises_the_never_derived_alarm():
+    """w2 must stay silent for an archived trail even though it is listed with
+    `derived_at` null forever now -- it is excluded from `_check_observed`
+    entirely (routed to `_skip_archived` instead), not merely coincidentally
+    silent."""
+    client = FakeClient([trail("t_a", archived=True)])
+    cycle = PollingCycle(client, FakeProvider())
+
+    await cycle.run_once()
+    assert (await cycle.run_once()).unobserved == []
+    assert (await cycle.run_once()).unobserved == [], (
+        "still never flagged a full cycle after first sight: it is archived, "
+        "not an unexplained gap in derivation"
+    )
+
+
+async def test_a_trail_archived_after_being_seen_derived_stops_being_checked():
+    """A trail seen once while healthy, then archived: it must not somehow be
+    flagged unobserved once archived, even though its last known condition is
+    still `derived_at` non-null from before archival."""
+    client = FakeClient([trail("t_a", derived_at=DERIVED_AT)])
+    cycle = PollingCycle(client, FakeProvider())
+    await cycle.run_once()
+
+    client._trails = [trail("t_a", archived=True, derived_at=None)]
     client.posts.clear()
-    third = await cycle.run_once()
-    assert [tid for tid, _ in client.posts] == ["t_b"]
-    assert third.unobserved == []
+    report = await cycle.run_once()
+
+    assert report.skipped_archived == 1
+    assert report.unobserved == []
+    assert client.posts == []

@@ -48,6 +48,7 @@ class CycleReport:
     rejected: int = 0
     unauthorized: int = 0
     archived: int = 0
+    skipped_archived: int = 0
     provider_failures: int = 0
     missing_coordinates: int = 0
     malformed_trails: int = 0
@@ -133,12 +134,37 @@ class PollingCycle:
 
         report.trails_seen = len(catalogue.trails)
         for trail in catalogue.trails:
+            if trail.archived:
+                self._skip_archived(trail, report)
+                continue
             self._check_observed(trail, report)
             await self._poll_trail(trail, report)
 
         report.buffered = len(self._buffer)
         self._warn_if_silently_idle(report)
         return report
+
+    def _skip_archived(self, trail: Trail, report: CycleReport) -> None:
+        """N4 as reworked 2026-12-23 (Brief §3/N4; Contract §13 corrected).
+
+        The API no longer excludes an archived trail from the default
+        `GET /api/v1/trails` -- it is flagged `archived: true` and stays
+        listed indefinitely (not deleted: its observations, conditions and
+        forecast stay stored). Discovery alone can therefore no longer stop
+        the worker from polling it; this is the new, explicit code that does.
+
+        Deliberately skips `_check_observed` too: the w2 never-derived alarm
+        exists to catch a trail that should have a condition but doesn't. An
+        archived trail is not expected to ever derive one again, so it must
+        never enter `_first_seen` / raise `unobserved` -- not "the alarm
+        happens to stay silent," but "this trail is no longer a candidate for
+        it," matching the pre-rework outcome (silence) for a different reason.
+        A trail archived mid-flight, after being seen once already, simply
+        stops being checked from this listing onward -- it cannot still be
+        flagged a cycle later, because it is never looked at again.
+        """
+        report.skipped_archived += 1
+        self._last_outcome[trail.id] = "archived; not polled"
 
     def _check_observed(self, trail: Trail, report: CycleReport) -> None:
         """Say so loudly when a listed trail has still never been derived.
@@ -152,10 +178,13 @@ class PollingCycle:
         First sight is held in memory only. A restart treats every trail as new,
         which delays the alarm by one cycle and can never raise a false one.
 
-        N4: an archived trail is excluded from the default listing the API
-        serves (Contract §10, 2026-12-21), so once archived it is never listed
-        here again -- this alarm cannot fire for it. There is no special case
-        in this method; the trail simply stops arriving as an argument.
+        N4, as reworked 2026-12-23: an archived trail no longer drops out of
+        the default listing (Brief §3/N4; Contract §13 corrected 2026-12-23,
+        amending but not deleting the 2026-12-21 entry that said the opposite).
+        It is instead routed to `_skip_archived` in `run_once` before it ever
+        reaches this method, so this method still never has to special-case
+        it -- the exclusion happens one call earlier than it used to, not
+        inside this method.
         """
         first_seen = self._first_seen.setdefault(trail.id, self._listings)
         if trail.condition.derived_at is not None or first_seen == self._listings:
@@ -282,7 +311,11 @@ class PollingCycle:
             # reasoning as UNAUTHORIZED/REJECTED -- but this is steady-state,
             # expected behaviour once a trail is archived, not a fault, so it
             # gets its own counter rather than being folded into `rejected` or
-            # treated as a cause of the silent-idle alarm.
+            # treated as a cause of the silent-idle alarm. This path is now
+            # reached only for a trail archived *after* this cycle's listing
+            # (so it was still unflagged when `run_once` polled it) -- a
+            # trail already flagged `archived: true` at listing time never
+            # reaches `_poll_trail` at all; see `_skip_archived`.
             report.archived += 1
         elif outcome is PostOutcome.NO_SUCH_ENDPOINT:
             report.endpoint_missing = True
@@ -299,12 +332,16 @@ class PollingCycle:
         never writes an observation -- indistinguishable from healthy operation
         unless somebody reads the API's data.
 
-        N4: an all-archived cycle is deliberately not named here. Once the API
-        stops listing an archived trail (next cycle), `trails_seen` reflects
-        that and this situation cannot recur for it -- there is no persistent
-        "stuck" state to name as there is for a bad credential or a missing
-        endpoint, both of which stay wrong until someone intervenes outside the
-        worker.
+        N4, as reworked 2026-12-23: an all-archived cycle is still deliberately
+        not named here as a cause. Before the rework this relied on an archived
+        trail dropping out of the next listing; now it stays listed but is
+        explicitly skipped (`_skip_archived`), so `trails_seen` can legitimately
+        be nonzero with every trail archived and nothing posted. Either way
+        there is no persistent "stuck" state to name as there is for a bad
+        credential or a missing endpoint, both of which stay wrong until
+        someone intervenes outside the worker -- an operator does not need to
+        act on an all-archived cycle, so the generic branch below still covers
+        it without inventing a specific cause.
         """
         if not report.wrote_nothing:
             return

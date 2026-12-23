@@ -62,6 +62,14 @@ class Trail:
 
     `latitude` and `longitude` are Optional so that a trail listed without them
     can be reported rather than polled at a default -- see `coordinates()`.
+
+    `archived` (N4, Contract §13 as reworked 2026-12-23): since the Brief
+    reversed the default-read rule, an archived trail is no longer excluded
+    from `GET /api/v1/trails` -- it stays listed, flagged `archived: true`,
+    until `?include_archived=false` is explicitly passed (which the worker
+    never does; see `TrailheadClient.list_trails`). A trail from a payload
+    with no `archived` key is treated as not archived, since that is every
+    catalogue element the API served before this field existed.
     """
 
     id: str
@@ -71,6 +79,7 @@ class Trail:
     latitude: float | None = None
     longitude: float | None = None
     condition: TrailCondition = field(default_factory=TrailCondition)
+    archived: bool = False
 
     @classmethod
     def from_api(cls, payload: object) -> Trail:
@@ -89,6 +98,7 @@ class Trail:
                 latitude=payload.get("latitude"),
                 longitude=payload.get("longitude"),
                 condition=TrailCondition.from_api(payload.get("condition")),
+                archived=bool(payload.get("archived", False)),
             )
         except KeyError as exc:
             raise MalformedTrail(trail_id, f"missing {exc}") from exc
