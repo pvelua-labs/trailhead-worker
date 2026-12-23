@@ -95,10 +95,16 @@ class TrailheadClient:
 
         N1: this is a read. It stays open and sends no credential.
 
-        N4: sends no `include_archived` param, so the API's default (archived
-        trails excluded) is what the worker sees. This is the whole mechanism
-        by which an archived trail stops being polled -- no separate worker-side
-        logic reacts to archival directly.
+        N4, as reworked 2026-12-23 (Brief §3/N4; Contract §13 corrected to
+        match): sends no `include_archived` param, so the API's default now
+        applies -- and the default is INCLUSION. An archived trail is
+        therefore served here same as any other, flagged `archived: true`
+        (see `Trail.archived`), until it is explicitly deleted rather than
+        archived. Discovery (this call) no longer does the work of stopping a
+        poll on its own: `PollingCycle` reads the flag on each row and skips
+        polling it explicitly. Before this rework the API excluded an archived
+        trail by default and the worker needed no logic of its own; that is no
+        longer the shape -- see `PollingCycle._poll_trail`.
         """
         response = await self._client.get(f"{self._base_url}/api/v1/trails")
         response.raise_for_status()
@@ -130,7 +136,10 @@ class TrailheadClient:
         healthy all-skipped cycle.
 
         N4 (Contract §10): a 409 means the trail was archived, possibly after
-        this cycle's listing already fetched weather for it. Also never
+        this cycle's listing already fetched weather for it -- the ordinary
+        case being a trail archived between this cycle's listing and this
+        post, since `PollingCycle` now skips a trail already flagged archived
+        at listing time and never reaches this call for it. Also never
         retried -- the trail's state is what refuses the write, not anything
         about the request -- but logged at INFO rather than ERROR: once
         archived, this is the expected steady state for any observation still
@@ -188,8 +197,7 @@ class TrailheadClient:
             return PostOutcome.UNAUTHORIZED
         if code == 409:
             logger.info(
-                "trail %s was archived; dropping this observation (it will stop "
-                "being listed next cycle): %s",
+                "trail %s was archived; dropping this observation: %s",
                 trail_id,
                 response.text[:500],
             )

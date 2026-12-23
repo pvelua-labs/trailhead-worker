@@ -92,6 +92,39 @@ def test_trail_without_coordinates_raises_rather_than_defaulting():
     assert "t_ridgeway" in str(excinfo.value)
 
 
+def test_trail_parses_archived_flag_when_present():
+    """N4 as reworked 2026-12-23: the API now serves an archived trail in the
+    default read, flagged `archived: true`."""
+    trail = Trail.from_api(
+        {
+            "id": "t_ridgeway",
+            "name": "Ridgeway Loop",
+            "surface": "dirt",
+            "elevation_m": 340,
+            "latitude": 51.5,
+            "longitude": -1.2,
+            "archived": True,
+        }
+    )
+    assert trail.archived is True
+
+
+def test_trail_defaults_to_not_archived_when_the_api_omits_the_field():
+    """Every catalogue element the API served before this field existed, and
+    any trail that has never been archived, carries no `archived` key at all."""
+    trail = Trail.from_api(
+        {
+            "id": "t_ridgeway",
+            "name": "Ridgeway Loop",
+            "surface": "dirt",
+            "elevation_m": 340,
+            "latitude": 51.5,
+            "longitude": -1.2,
+        }
+    )
+    assert trail.archived is False
+
+
 def forecast_day(day=date(2026, 8, 11)) -> ForecastDay:
     return ForecastDay(
         date=day,
